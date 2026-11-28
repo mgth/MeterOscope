@@ -381,4 +381,13 @@ fn zone_vide() {
     // Zone fine mais non vide : ses pixels restent pris.
     let zone = [Pt::new(10.25, 10.), Pt::new(10.75, 10.), Pt::new(10.75, 1810.), Pt::new(10.25, 1810.)];
     assert!(!prepare(&img, Some(&zone), u32::MAX, false).is_empty());
+    // Rectangle aplati incliné : aligné sur une oblique, toujours vide.
+    let zone = [Pt::new(10., 10.), Pt::new(50.5, 1200.), Pt::new(50.5, 1200.), Pt::new(10., 10.)];
+    assert!(prepare(&img, Some(&zone), u32::MAX, false).is_empty());
+    // Surface croisée en papillon : aire signée nulle, mais deux lobes pleins.
+    let zone = [Pt::new(10., 10.), Pt::new(50., 50.), Pt::new(10., 50.), Pt::new(50., 10.)];
+    assert!(polygon_area(&zone).abs() < 1e-9);
+    let p = prepare(&img, Some(&zone), u32::MAX, false);
+    assert!(!p.is_empty());
+    assert_eq!(p.histogram().iter().sum::<u64>(), 800);
 }

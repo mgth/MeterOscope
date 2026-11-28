@@ -17,7 +17,7 @@
 
 use image::RgbaImage;
 use meteroscope_core::Pt;
-use meteroscope_core::geometry::{point_in_polygon, polygon_area};
+use meteroscope_core::geometry::{dist_point_line, point_in_polygon};
 use std::sync::mpsc;
 
 /// Nombre maximal de fils de calcul.
@@ -104,12 +104,24 @@ pub struct Detection {
 
 // ---------- préparation ----------
 
+/// Contour sans intérieur : points confondus ou tous alignés. L'aire signée
+/// ne convient pas : celle d'une surface croisée (en « papillon ») est nulle,
+/// ses deux lobes se compensant, alors que la règle pair-impair de
+/// [`point_in_polygon`] les remplit tous deux.
+fn degenerate(z: &[Pt]) -> bool {
+    // Droite candidate : du premier point au plus éloigné de lui (points
+    // confondus : distances à `o`, toutes nulles).
+    let o = z[0];
+    let far = z.iter().copied().max_by(|a, b| a.dist(o).total_cmp(&b.dist(o))).unwrap_or(o);
+    z.iter().all(|&p| dist_point_line(p, o, far) < 1e-9)
+}
+
 /// Rectangle entier `(x0, y0, w, h)` de l'image couvrant la zone.
 fn zone_bounds(img_w: u32, img_h: u32, zone: Option<&[Pt]>) -> (u32, u32, u32, u32) {
     let Some(z) = zone.filter(|z| z.len() >= 3) else { return (0, 0, img_w, img_h) };
-    // Zone d'aire nulle (rectangle aplati, même à une abscisse non entière) :
+    // Contour dégénéré (rectangle aplati, même à une abscisse non entière) :
     // aucun pixel, avant que l'arrondi des bornes n'en fasse une colonne.
-    if polygon_area(z).abs() < 1e-9 {
+    if degenerate(z) {
         return (0, 0, 0, 0);
     }
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
