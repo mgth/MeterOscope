@@ -734,3 +734,28 @@ fn couleur_libre_a_cote_de_la_palette() {
     assert_eq!(harness.state().doc.get(a).unwrap().color, meteroscope_core::PALETTE[0]);
     assert!(harness.query_by_label("Couleur libre").is_none());
 }
+
+/// La vue déplace toute la sélection multiple au clavier et le signale
+/// (`NUDGED_KEY`, voir `meteroscope_canvas`) : la liste garde la sélection,
+/// bien qu'aucune mesure retenue ne soit restée identique.
+#[test]
+fn selection_gardee_apres_deplacement_au_clavier() {
+    meteroscope_i18n::set_language("fr");
+    let mut doc = Document::new();
+    let ids: Vec<u64> = (1..=3).map(|i| doc.add(length(i as f64 * 10.0))).collect();
+    let mut harness = panel_harness(doc);
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    harness.run();
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), ids);
+    // Ce que fait la vue : tout déplacer, signaler le tableau touché.
+    for m in &mut harness.state_mut().doc.measurements {
+        m.shape.translate(1.0, 0.0);
+    }
+    let buf = harness.state().doc.measurements.as_ptr() as usize;
+    let pass = harness.ctx.cumulative_pass_nr();
+    // Hors d'une passe, le compteur vaut déjà le numéro de la suivante.
+    harness.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("meteroscope_deplacement_clavier"), (pass - 1, buf)));
+    harness.step();
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), ids);
+}

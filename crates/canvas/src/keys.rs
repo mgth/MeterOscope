@@ -8,7 +8,11 @@
 //!   (clé [`SELECTION_KEY`], voir `meteroscope_panels::list`) ;
 //! - elle publie le décalage en pixels image d'une copie (Ctrl+D), qui doit
 //!   paraître décalée de quelques pixels écran quel que soit le zoom
-//!   (clé [`DUPLICATE_OFFSET_KEY`]).
+//!   (clé [`DUPLICATE_OFFSET_KEY`]) ;
+//! - après avoir déplacé des mesures entières, elle signale à la liste le
+//!   tableau de mesures touché (clé [`NUDGED_KEY`]) : la liste reconnaît
+//!   son document à des mesures restées identiques, et une sélection
+//!   multiple déplacée en bloc n'en a plus aucune.
 
 use crate::{Canvas, GestureKind, ROTATE_GAP, edit};
 use egui::{Event, Key, Ui};
@@ -19,6 +23,8 @@ use crate::view::Xf;
 pub const SELECTION_KEY: &str = "meteroscope_selection_publiee";
 /// Clé du décalage d'une copie en pixels image : `(dx, dy)`.
 pub const DUPLICATE_OFFSET_KEY: &str = "meteroscope_decalage_copie";
+/// Clé du déplacement au clavier : `(n° de passe, adresse du tableau des mesures)`.
+pub const NUDGED_KEY: &str = "meteroscope_deplacement_clavier";
 /// Décalage d'une copie à l'écran (pixels écran, vers le bas et la droite).
 pub const DUPLICATE_SCREEN_OFFSET: f32 = 12.0;
 /// Deux appuis de flèche plus espacés que ce délai (secondes) font deux pas
@@ -39,8 +45,10 @@ pub(crate) enum NudgeTarget {
 #[derive(Clone, Debug)]
 pub(crate) struct Burst {
     target: NudgeTarget,
-    /// Révision du document après le dernier déplacement.
+    /// Révision du document après le dernier déplacement, et son tableau de
+    /// mesures (un autre document peut avoir la même révision).
     revision: u64,
+    buf: usize,
     time: f64,
 }
 
@@ -69,6 +77,12 @@ pub(crate) fn arrow_delta(events: &[Event]) -> Option<(f64, f64)> {
     any.then_some(d)
 }
 
+/// Adresse du tableau des mesures de `doc` : distingue les documents d'une
+/// série (mêmes ids) tant qu'il n'est pas réalloué.
+pub(crate) fn buf_of(doc: &Document) -> usize {
+    doc.measurements.as_ptr() as usize
+}
+
 /// Sélection de la liste si elle a été publiée à cette frame et contient la
 /// mesure sélectionnée du document, sinon celle-ci seule.
 pub(crate) fn selection(ui: &Ui, doc: &Document) -> Vec<u64> {
@@ -92,7 +106,8 @@ impl Canvas {
     /// Oublie la poignée active si sa mesure n'est plus la sélection.
     pub(crate) fn sync_active_handle(&mut self, doc: &Document, xf: Xf) {
         let keep = self.active_handle.is_some_and(|(id, i)| {
-            doc.selected == Some(id)
+            self.active_buf == buf_of(doc)
+                && doc.selected == Some(id)
                 && doc.get(id).is_some_and(|m| m.visible && i < edit::handles(&m.shape, xf.img_len(ROTATE_GAP)).len())
         });
         if !keep {
@@ -133,7 +148,9 @@ impl Canvas {
         let same = self
             .burst
             .as_ref()
-            .is_some_and(|b| b.target == target && b.revision == doc.revision() && time - b.time <= BURST_DELAY);
+            .is_some_and(|b| {
+                b.target == target && b.revision == doc.revision() && b.buf == buf_of(doc) && time - b.time <= BURST_DELAY
+            });
         if !same {
             doc.checkpoint();
         }
@@ -151,8 +168,10 @@ impl Canvas {
                         m.shape.translate(dx, dy);
                     }
                 }
+                let mark = (ui.ctx().cumulative_pass_nr(), buf_of(doc));
+                ui.data_mut(|d| d.insert_temp(egui::Id::unique(NUDGED_KEY), mark));
             }
         }
-        self.burst = Some(Burst { target, revision: doc.revision(), time });
+        self.burst = Some(Burst { target, revision: doc.revision(), buf: buf_of(doc), time });
     }
 }

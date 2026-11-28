@@ -74,20 +74,30 @@ impl Multi {
     /// moins doit être restée identique (une édition entre deux frames n'en
     /// touche qu'une), écartent le cas d'une adresse libérée puis reprise par
     /// le tableau d'un autre document.
-    fn same_doc(&self, doc: &Document) -> bool {
+    ///
+    /// Exception : les flèches de la vue viennent de déplacer toute la
+    /// sélection (frame précédente, même tableau, rien de réalloué entre-temps).
+    fn same_doc(&self, ctx: &egui::Context, doc: &Document) -> bool {
+        let nudged: Option<(u64, usize)> = ctx.data(|d| d.get_temp(egui::Id::unique(NUDGED_KEY)));
+        let nudged = nudged.is_some_and(|(pass, buf)| pass + 1 == ctx.cumulative_pass_nr() && buf == buf_of(doc));
         self.marks.is_empty()
             || (self.buf == buf_of(doc)
-                && self.marks.iter().any(|(id, name, shape)| doc.get(*id).is_some_and(|m| m.name == *name && m.shape == *shape)))
+                && (nudged
+                    || self
+                        .marks
+                        .iter()
+                        .any(|(id, name, shape)| doc.get(*id).is_some_and(|m| m.name == *name && m.shape == *shape))))
     }
 }
 
-/// Clés partagées avec la vue image (`meteroscope_canvas::SELECTION_KEY`
-/// et `DUPLICATE_OFFSET_KEY`, mêmes chaînes) : les deux crates ne dépendent
+/// Clés partagées avec la vue image (`meteroscope_canvas::SELECTION_KEY`,
+/// `DUPLICATE_OFFSET_KEY` et `NUDGED_KEY`, mêmes chaînes) : les deux crates ne dépendent
 /// pas l'une de l'autre. La liste publie à chaque frame la sélection
 /// multiple, que les flèches de la vue déplacent ; la vue publie le décalage
 /// en pixels image qui paraît de quelques pixels à l'écran (Ctrl+D).
 const SELECTION_KEY: &str = "meteroscope_selection_publiee";
 const DUPLICATE_OFFSET_KEY: &str = "meteroscope_decalage_copie";
+const NUDGED_KEY: &str = "meteroscope_deplacement_clavier";
 /// Décalage d'une copie (pixels image) avant le premier affichage de la vue.
 const DUPLICATE_FALLBACK: (f64, f64) = (10.0, 10.0);
 
@@ -107,7 +117,7 @@ fn buf_of(doc: &Document) -> usize {
 /// document), sinon celle-ci seule.
 pub fn selection(ctx: &egui::Context, doc: &Document) -> Vec<u64> {
     let multi = Multi::load(ctx);
-    let multi = if multi.same_doc(doc) { multi.ids } else { Vec::new() };
+    let multi = if multi.same_doc(ctx, doc) { multi.ids } else { Vec::new() };
     match doc.selected {
         Some(id) if multi.contains(&id) => multi.into_iter().filter(|m| doc.get(*m).is_some()).collect(),
         Some(id) => vec![id],
@@ -169,7 +179,7 @@ fn panel(ui: &mut Ui, doc: &mut Document, presets: Option<&mut ScalePresets>) ->
     let state_id = ui.scope_id().with("meteroscope_panneau_mesures");
     let mut st: ListState = ui.data(|d| d.get_temp(state_id)).unwrap_or_default();
     // Autre document : le renommage et l'ancre visaient ses homonymes.
-    if !Multi::load(ui.ctx()).same_doc(doc) {
+    if !Multi::load(ui.ctx()).same_doc(ui.ctx(), doc) {
         st.renaming = None;
         st.anchor = None;
     }
@@ -848,7 +858,7 @@ fn multi_bar(ui: &mut Ui, doc: &Document, multi: &[u64], groups: &[String], acti
                     actions.push((0, RowAction::MultiGroup(g)));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, c) in PALETTE.into_iter().enumerate() {
                     let all = multi.iter().all(|id| doc.get(*id).is_some_and(|m| m.color == c));
@@ -856,7 +866,7 @@ fn multi_bar(ui: &mut Ui, doc: &Document, multi: &[u64], groups: &[String], acti
                         actions.push((0, RowAction::MultiColor(c)));
                     }
                 }
-                let free = ui.button(tr!("item.color_free")).on_hover_text(tr!("multi.color_tip"));
+                let free = free_color_button(ui).on_hover_text(tr!("item.color_free"));
                 Popup::menu(&free).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
                     let current = doc.get(multi[0]).map_or(PALETTE[0], |m| m.color);
                     if let Some(c) = free_color(ui, current) {
@@ -864,7 +874,7 @@ fn multi_bar(ui: &mut Ui, doc: &Document, multi: &[u64], groups: &[String], acti
                     }
                 });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let any_visible = multi.iter().any(|id| doc.get(*id).is_some_and(|m| m.visible));
                 let label = if any_visible { tr!("multi.hide") } else { tr!("multi.show") };
                 if ui.button(label).clicked() {
@@ -894,6 +904,22 @@ fn color_swatch(ui: &mut Ui, color: Color32, filled: bool) -> egui::Response {
     } else {
         // Mesure masquée : simple anneau.
         painter.circle_stroke(rect.center(), r - 1.0, Stroke::new(2.0, color));
+    }
+    resp
+}
+
+/// Bouton rond, cerclé des teintes, qui ouvre le sélecteur de couleur libre.
+fn free_color_button(ui: &mut Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("item.color_free")));
+    let (c, r) = (rect.center(), if resp.hovered() { 9.0 } else { 8.0 });
+    let n = 12;
+    for k in 0..n {
+        let a0 = k as f32 / n as f32 * std::f32::consts::TAU;
+        let a1 = (k + 1) as f32 / n as f32 * std::f32::consts::TAU;
+        let hue = Color32::from(egui::ecolor::Hsva::new(k as f32 / n as f32, 0.9, 1.0, 1.0));
+        let p = |a: f32| c + r * vec2(a.cos(), a.sin());
+        ui.painter().line_segment([p(a0), p(a1)], Stroke::new(4.0, hue));
     }
     resp
 }

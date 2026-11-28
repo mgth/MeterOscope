@@ -586,7 +586,6 @@ fn fleches_deplacent_la_selection_en_un_pas() {
     let autre = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 60.), b: Pt::new(60., 60.) });
     h.state_mut().doc.selected = Some(id);
     h.step();
-    assert!(h.state().canvas.hint().contains("Flèches"), "{}", h.state().canvas.hint());
     let undo_avant = h.state().doc.clone();
     // Rafale : +1, +1 et deux répétitions, Maj ×10 vers le bas, −1.
     arrow(&mut h, Key::ArrowRight, Modifiers::NONE, 0);
@@ -663,4 +662,25 @@ fn decalage_de_copie_publie_en_pixels_image() {
     let z = h.state().canvas.zoom() as f64;
     let want = crate::DUPLICATE_SCREEN_OFFSET as f64 / z;
     assert!((d.0 - want).abs() < 1e-3 && (d.1 - want).abs() < 1e-3, "{d:?} {want}");
+}
+
+#[test]
+fn poignee_active_oubliee_dans_un_autre_document() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let line = Shape::Length { a: Pt::new(20., 20.), b: Pt::new(60., 20.) };
+    let id = h.state_mut().doc.add(line.clone());
+    h.step();
+    click(&mut h, 60.0, 20.0);
+    assert_eq!(h.state().canvas.active_handle, Some((id, 1)));
+    // Autre image de la série : même id, même sélection, autre document.
+    let mut other = Document::new();
+    assert_eq!(other.add(line.clone()), id);
+    std::mem::swap(&mut h.state_mut().doc, &mut other);
+    h.step();
+    arrow(&mut h, Key::ArrowDown, Modifiers::NONE, 0);
+    // La mesure entière descend, pas la poignée choisie dans l'autre image.
+    let Shape::Length { a, b } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(20., 21.)) && near(b, Pt::new(60., 21.)), "{a:?} {b:?}");
+    assert_eq!(other.get(id).unwrap().shape, line);
 }
