@@ -26,9 +26,11 @@ pub fn label_text(shape: &Shape, cal: &Calibration, marker_no: usize) -> String 
     }
 }
 
-/// Numéro que porte le nom d'une mesure (« Marqueur 3 » → 3).
+/// Numéro que porte le nom d'une mesure (« Marqueur 3 » → 3). Les espaces
+/// autour du nom sont ignorés, pour que le comptage des numéros et
+/// l'étiquette dessinée lisent le même nom.
 fn name_number(name: &str) -> Option<usize> {
-    name.rsplit(char::is_whitespace).next()?.parse().ok().filter(|n| *n > 0)
+    name.trim().rsplit(char::is_whitespace).next()?.parse().ok().filter(|n| *n > 0)
 }
 
 /// Étiquette dessinée à côté de chaque marqueur, par identifiant de mesure,
@@ -85,6 +87,9 @@ mod tests {
         // même étiquette, chacun affiche son nom.
         doc.get_mut(ids[0]).unwrap().name = "Lot A 1".to_owned();
         doc.get_mut(ids[2]).unwrap().name = "Lot B 1".to_owned();
+        assert_eq!(labels(&doc), ["Lot A 1", "", "Lot B 1", "4"]);
+        // Un espace final ne cache pas le numéro au comptage.
+        doc.get_mut(ids[2]).unwrap().name = "Lot B 1 ".to_owned();
         assert_eq!(labels(&doc), ["Lot A 1", "", "Lot B 1", "4"]);
         // Sans nom : le rang dans la liste des marqueurs.
         doc.get_mut(ids[3]).unwrap().name = "  ".to_owned();
