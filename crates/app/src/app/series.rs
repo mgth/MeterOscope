@@ -20,7 +20,7 @@ use crate::thumbs::{Thumbs, load_transformed};
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui};
 use image::RgbaImage;
 use meteroscope_core::series::Entry;
-use meteroscope_core::{Document, Orientation, Series, Tool, Undone, series_summary};
+use meteroscope_core::{Document, Orientation, Series, Tool, Undone};
 use meteroscope_i18n::tr;
 use meteroscope_io as io;
 use std::collections::{HashMap, HashSet};
@@ -52,11 +52,118 @@ struct Extra {
     missing: bool,
 }
 
-/// Export des images annotées en cours (dans un fil à part).
+/// Sortie de toute la série calculée image par image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeriesOutput {
+    /// Images annotées en PNG, une par image.
+    Png,
+    /// Images annotées en SVG, une par image.
+    Svg,
+    /// Rapport PDF de toute la série, un seul fichier.
+    Pdf,
+}
+
+/// Image d'une sortie de série : d'où relire ses pixels, son document, son
+/// nom affiché et (PNG, SVG) le fichier à écrire.
+struct Item {
+    source: Source,
+    doc: Document,
+    name: String,
+    out: PathBuf,
+}
+
+enum Source {
+    /// Fichier, et rotations et miroirs à lui appliquer.
+    File(PathBuf, Vec<io::Transform>),
+    Pixels(RgbaImage),
+}
+
+/// Nouvelles du fil d'export.
+enum Progress {
+    /// Une image traitée (erreur éventuelle).
+    Image(Option<String>),
+    /// Tout est fini ; pour le rapport, erreur d'écriture éventuelle.
+    Done(Option<String>),
+}
+
+/// Export de toute la série en cours (dans un fil à part).
 struct ExportJob {
-    rx: Receiver<(usize, usize, Option<String>)>,
-    dir: String,
+    rx: Receiver<Progress>,
+    kind: SeriesOutput,
+    /// Dossier (images) ou fichier (rapport) de destination, pour le message final.
+    dest: String,
+    total: usize,
+    done: usize,
     failed: usize,
+    error: Option<String>,
+}
+
+/// Tout ce qu'il faut à un export de série, hors du fil d'interface.
+struct Plan {
+    kind: SeriesOutput,
+    items: Vec<Item>,
+    /// Nom et document de chaque image de la série (synthèse du rapport).
+    tables: Vec<(String, Document)>,
+    info: io::ReportInfo,
+    brightness: f32,
+    contrast: f32,
+    filter: io::RotationFilter,
+    /// Fichier du rapport (sortie PDF).
+    pdf: Option<PathBuf>,
+}
+
+/// Fait l'export `plan`, une image à la fois : relue, corrigée de sa
+/// perspective, réglée (luminosité, contraste), puis écrite (PNG, SVG) ou
+/// ajoutée au rapport, et libérée avant la suivante. `send` reçoit la
+/// progression ; s'il rend `false` (application fermée), l'export s'arrête.
+fn run_series_export(plan: Plan, mut send: impl FnMut(Progress) -> bool) {
+    let Plan { kind, items, tables, info, brightness, contrast, filter, pdf } = plan;
+    let mut report = match (kind, &pdf) {
+        (SeriesOutput::Pdf, Some(_)) => Some(io::SeriesReport::new(info, tables.len())),
+        _ => None,
+    };
+    for item in items {
+        let r = match item.source {
+            Source::File(p, t) => load_transformed(&p, &t),
+            Source::Pixels(px) => Ok(px),
+        }
+        .and_then(|img| {
+            // Les mesures sont dans l'image corrigée de la perspective.
+            let img = match &item.doc.perspective {
+                Some(p) => io::warp_perspective(&img, p, filter).unwrap_or(img),
+                None => img,
+            };
+            let base = if brightness != 0.0 || contrast != 0.0 { io::adjust(&img, brightness, contrast) } else { img };
+            // Comme l'export d'une image : redressement compris.
+            match (kind, &mut report) {
+                (SeriesOutput::Pdf, Some(report)) => {
+                    report.add_image(&item.name, &base, &item.doc, filter);
+                    Ok(())
+                }
+                (SeriesOutput::Svg, _) => io::export_svg(&base, &item.doc, &io::SvgBackground::Embedded, &item.out),
+                _ => io::save_image(&io::render_view(&base, &item.doc, filter), &item.out),
+            }
+        });
+        if !send(Progress::Image(r.err().map(|e| format!("{e:#}")))) {
+            return;
+        }
+    }
+    let written = match (report, &pdf) {
+        (Some(report), Some(path)) => {
+            let docs: Vec<(String, &Document)> = tables.iter().map(|(n, d)| (n.clone(), d)).collect();
+            io::write_series_report(report, &docs, path).err().map(|e| format!("{e:#}"))
+        }
+        _ => None,
+    };
+    send(Progress::Done(written));
+}
+
+/// Message de progression d'un export de série.
+fn progress_text(kind: SeriesOutput, done: usize, total: usize) -> String {
+    match kind {
+        SeriesOutput::Pdf => tr!("msg.series_report_progress", done = done, total = total),
+        _ => tr!("msg.series_export_progress", done = done, total = total),
+    }
 }
 
 pub(crate) struct SeriesState {
@@ -635,23 +742,36 @@ impl MeterOscopeApp {
         }
     }
 
-    /// Images annotées de toute la série dans un dossier, une par image,
-    /// calculées dans un fil à part (la progression s'affiche en bas).
-    fn series_export_images(&mut self, ctx: &egui::Context) {
+    /// Sorties image par image de toute la série : images annotées (PNG ou
+    /// SVG, une par image, dans un dossier) ou rapport PDF (un seul fichier).
+    /// Les images sont relues de leur fichier une par une, dans un fil à part
+    /// (la progression s'affiche en bas) ; perspective, orientation,
+    /// redressement, luminosité et contraste sont appliqués comme à l'écran.
+    fn series_export(&mut self, ctx: &egui::Context, kind: SeriesOutput) {
         if self.series.export.is_some() {
             return;
         }
-        let Some(dir) = self.file_dialog(tr!("dialog.export_series_images")).pick_folder() else { return };
-        // Le dossier choisi est retenu, comme celui d'un fichier enregistré.
-        self.settings.set_last_dir_of(&dir.join("x"));
+        // Destination : un dossier pour les images, un fichier pour le rapport.
+        let (dir, pdf) = match kind {
+            SeriesOutput::Pdf => {
+                let name = format!("{}{}.pdf", self.series_stem(), tr!("file.report_suffix"));
+                let Some(p) = self.save_dialog_named(tr!("dialog.export_series_pdf"), &name, "pdf") else { return };
+                (p.parent().map(Path::to_path_buf).unwrap_or_default(), Some(p))
+            }
+            SeriesOutput::Png | SeriesOutput::Svg => {
+                let title = if kind == SeriesOutput::Png { tr!("dialog.export_series_images") } else { tr!("dialog.export_series_svg") };
+                let Some(dir) = self.file_dialog(title).pick_folder() else { return };
+                // Le dossier choisi est retenu, comme celui d'un fichier enregistré.
+                self.settings.set_last_dir_of(&dir.join("x"));
+                (dir, None)
+            }
+        };
         self.sync_orientation();
         self.series_sync();
-        enum Source {
-            File(PathBuf, Vec<io::Transform>),
-            Pixels(RgbaImage),
-        }
         let suffix = tr!("file.measurements_suffix");
+        let ext = if kind == SeriesOutput::Svg { "svg" } else { "png" };
         let active = self.series.model.active();
+        let shown = names(&self.series.model);
         let mut used = HashSet::new();
         let mut items = vec![];
         for (i, (e, doc)) in self.series.model.docs(self.image_doc()).enumerate() {
@@ -676,66 +796,69 @@ impl MeterOscopeApp {
             let stem = e.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| format!("capture-{:02}", i + 1), |s| s.to_string_lossy().into_owned());
             // Jamais sur un fichier déjà présent : ce pourrait être une photo
             // d'origine, sous ce nom, par un lien symbolique ou un lien physique.
-            let name = free_name(&stem, &format!("{suffix}.png"), |name| !used.contains(name) && !dir.join(name).exists());
-            used.insert(name.clone());
-            items.push((source, doc.clone(), dir.join(name)));
+            let file = free_name(&stem, &format!("{suffix}.{ext}"), |name| !used.contains(name) && !dir.join(name).exists());
+            used.insert(file.clone());
+            items.push(Item { source, doc: doc.clone(), name: shown[i].clone(), out: dir.join(file) });
         }
         let total = items.len();
         if total == 0 {
             return;
         }
+        // Synthèse du rapport : toute la série, images introuvables comprises.
+        let tables: Vec<(String, Document)> = self.series_tables().into_iter().map(|(n, d)| (n, d.clone())).collect();
+        let info = io::ReportInfo { title: tr!("report.series_title").to_owned(), image_name: String::new(), date: io::today() };
+        let plan = Plan { kind, items, tables, info, brightness: self.brightness, contrast: self.contrast, filter: self.filter.unwrap_or_default(), pdf: pdf.clone() };
         let (tx, rx) = channel();
-        let (brightness, contrast, ctx) = (self.brightness, self.contrast, ctx.clone());
-        let filter = self.filter.unwrap_or_default();
+        let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("export-serie".to_owned()).spawn(move || {
-            for (k, (source, doc, out)) in items.into_iter().enumerate() {
-                let r = match source {
-                    Source::File(p, t) => load_transformed(&p, &t),
-                    Source::Pixels(px) => Ok(px),
-                }
-                .and_then(|img| {
-                    // Les mesures sont dans l'image corrigée de la perspective.
-                    let img = match &doc.perspective {
-                        Some(p) => io::warp_perspective(&img, p, filter).unwrap_or(img),
-                        None => img,
-                    };
-                    let base = if brightness != 0.0 || contrast != 0.0 { io::adjust(&img, brightness, contrast) } else { img };
-                    // Comme l'export d'une image : redressement compris.
-                    io::save_image(&io::render_view(&base, &doc, filter), &out)
-                });
-                if tx.send((k + 1, total, r.err().map(|e| format!("{e:#}")))).is_err() {
-                    break;
-                }
+            run_series_export(plan, |p| {
+                let sent = tx.send(p).is_ok();
                 ctx.request_repaint();
-            }
+                sent
+            });
         });
         if spawned.is_ok() {
-            self.series.export = Some(ExportJob { rx, dir: dir.to_string_lossy().into_owned(), failed: 0 });
-            self.info(tr!("msg.series_export_progress", done = 0, total = total));
+            let dest = pdf.as_deref().unwrap_or(&dir).to_string_lossy().into_owned();
+            self.series.export = Some(ExportJob { rx, kind, dest, total, done: 0, failed: 0, error: None });
+            self.info(progress_text(kind, 0, total));
         }
     }
 
     fn series_export_poll(&mut self) {
         let Some(job) = &mut self.series.export else { return };
-        let mut last = None;
-        let mut error = None;
-        while let Ok((done, total, e)) = job.rx.try_recv() {
-            if e.is_some() {
-                job.failed += 1;
-                error = e;
+        let mut finished = None;
+        let mut moved = false;
+        while let Ok(p) = job.rx.try_recv() {
+            match p {
+                Progress::Image(e) => {
+                    job.done += 1;
+                    moved = true;
+                    if e.is_some() {
+                        job.failed += 1;
+                        job.error = e;
+                    }
+                }
+                Progress::Done(e) => finished = Some(e),
             }
-            last = Some((done, total));
         }
-        let Some((done, total)) = last else { return };
-        if done < total {
-            self.info(tr!("msg.series_export_progress", done = done, total = total));
+        let Some(written) = finished else {
+            if moved {
+                let text = progress_text(job.kind, job.done, job.total);
+                self.info(text);
+            }
             return;
-        }
+        };
         let job = self.series.export.take().unwrap();
-        match error {
-            Some(e) if job.failed > 0 => self.error(tr!("msg.series_export_failed", n = job.failed, detail = e)),
-            _ if job.failed > 0 => self.error(tr!("msg.series_export_failed", n = job.failed, detail = "")),
-            _ => self.info(tr!("msg.series_exported", n = total, dir = job.dir)),
+        if let Some(e) = written {
+            self.error(e);
+        } else if job.failed > 0 {
+            self.error(tr!("msg.series_export_failed", n = job.failed, detail = job.error.unwrap_or_default()));
+        } else {
+            self.info(match job.kind {
+                SeriesOutput::Png => tr!("msg.series_exported", n = job.total, dir = job.dest),
+                SeriesOutput::Svg => tr!("msg.series_svg_exported", n = job.total, dir = job.dest),
+                SeriesOutput::Pdf => format!("{} — {}", tr!("msg.pdf_exported"), job.dest),
+            });
         }
     }
 
@@ -754,9 +877,16 @@ impl MeterOscopeApp {
             ui.ctx().copy_text(io::series_clipboard_table(&self.series_tables()));
             self.info(tr!("msg.table_copied"));
         }
-        if ui.add_enabled(self.series.export.is_none(), egui::Button::new(tr!("series.export_images"))).clicked() {
-            let ctx = ui.ctx().clone();
-            self.series_export_images(&ctx);
+        let free = self.series.export.is_none();
+        for (kind, label) in [
+            (SeriesOutput::Png, tr!("series.export_images")),
+            (SeriesOutput::Svg, tr!("series.export_svg")),
+            (SeriesOutput::Pdf, tr!("series.export_pdf")),
+        ] {
+            if ui.add_enabled(free, egui::Button::new(label)).clicked() {
+                let ctx = ui.ctx().clone();
+                self.series_export(&ctx, kind);
+            }
         }
     }
 
@@ -973,9 +1103,11 @@ impl MeterOscopeApp {
         }
         egui::Panel::bottom("series_stats").resizable(false).show(ui, |ui| {
             egui::CollapsingHeader::new(RichText::new(tr!("series.stats_title", n = m.len())).strong()).id_salt("meteroscope_stats_serie").default_open(false).show(ui, |ui| {
-                let summary = series_summary(m.docs(self.image_doc()).map(|(_, d)| d));
-                let markers: usize = m.docs(self.image_doc()).map(|(_, d)| d.marker_count()).sum();
-                if summary.is_empty() && markers == 0 {
+                let docs: Vec<&Document> = m.docs(self.image_doc()).map(|(_, d)| d).collect();
+                // Même découpage par groupe que le CSV et le rapport.
+                let sections = io::stats_sections(&docs);
+                let markers: usize = docs.iter().map(|d| d.marker_count()).sum();
+                if sections.is_empty() && markers == 0 {
                     ui.label(RichText::new(tr!("stats.empty")).weak());
                     return;
                 }
@@ -987,14 +1119,20 @@ impl MeterOscopeApp {
                             ui.label(RichText::new(h).small().weak());
                         }
                         ui.end_row();
-                        for (kind, _, unit, s) in &summary {
-                            ui.label(RichText::new(format!("{} ({unit})", kind.label())).strong());
-                            ui.label(s.n.to_string());
-                            let sd = if s.n < 2 { "—".to_owned() } else { number(s.sd) };
-                            for v in [number(s.mean), sd, number(s.min), number(s.max)] {
-                                ui.label(v);
+                        for (group, stats) in &sections {
+                            if let Some(g) = group {
+                                ui.label(RichText::new(g).strong().underline());
+                                ui.end_row();
                             }
-                            ui.end_row();
+                            for (kind, _, unit, s) in stats {
+                                ui.label(RichText::new(format!("{} ({unit})", kind.label())).strong());
+                                ui.label(s.n.to_string());
+                                let sd = s.std_dev().map_or_else(|| "—".to_owned(), number);
+                                for v in [number(s.mean), sd, number(s.min), number(s.max)] {
+                                    ui.label(v);
+                                }
+                                ui.end_row();
+                            }
                         }
                         if markers > 0 {
                             ui.label(RichText::new(tr!("stats.markers")).strong());
@@ -1155,5 +1293,97 @@ mod tests {
         let reserved: HashSet<PathBuf> = [PathBuf::from("/d/lot-01.png")].into();
         let name = free_name("lot-01", ".png", |n| !reserved.contains(&Path::new("/d").join(n)));
         assert_eq!(name, "lot-01-2.png");
+    }
+
+    /// Export de toute la série par le chemin de l'application : une image
+    /// tournée par son orientation, une à perspective corrigée, une
+    /// redressée, une introuvable ; groupes sur deux images.
+    #[test]
+    fn export_de_serie_image_par_image() {
+        use meteroscope_core::{Perspective, Pt, Shape};
+        meteroscope_i18n::set_language("fr");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-series-export");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = |name: &str, w, h| {
+            let p = dir.join(name);
+            io::save_image(&RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x % 256) as u8, (y % 256) as u8, 120, 255])), &p).unwrap();
+            p
+        };
+        let (a, b, c) = (png("a.png", 320, 240), png("b.png", 500, 400), png("c.png", 200, 260));
+        let length = |d: &mut Document, l: f64| d.add(Shape::Length { a: Pt::new(20., 20.), b: Pt::new(20. + l, 20.) });
+        let mut da = Document::new();
+        let ia = length(&mut da, 100.);
+        da.set_group(&[ia], "Lot");
+        let mut db = Document::new();
+        let p = Perspective::from_quad([Pt::new(50., 40.), Pt::new(450., 60.), Pt::new(430., 360.), Pt::new(70., 340.)], (500, 400), Some(1.5)).unwrap();
+        let flat = p.size;
+        db.perspective = Some(p);
+        length(&mut db, 80.);
+        let mut dc = Document::new();
+        let ic = length(&mut dc, 60.);
+        dc.set_group(&[ic], "Lot");
+        dc.rotation = 10.0;
+        let docs = [("a.png", a, da, vec![]), ("b.png", b, db, vec![]), ("c.png", c, dc, vec![io::Transform::RotateRight]), ("absent.png", dir.join("absent.png"), Document::new(), vec![])];
+        // c.png pivoté d'un quart de tour (260 × 200), puis redressé de 10°.
+        let expected = [(320, 240), flat, io::rotated_dimensions(260, 200, 10.0)];
+        let tables: Vec<(String, Document)> = docs.iter().map(|(n, _, d, _)| (n.to_string(), d.clone())).collect();
+        for kind in [SeriesOutput::Svg, SeriesOutput::Png, SeriesOutput::Pdf] {
+            let ext = if kind == SeriesOutput::Svg { "svg" } else { "png" };
+            let items = docs
+                .iter()
+                .map(|(n, path, d, t)| Item { source: Source::File(path.clone(), t.clone()), doc: d.clone(), name: n.to_string(), out: dir.join(n.replace(".png", &format!("-mesures.{ext}"))) })
+                .collect();
+            let pdf = (kind == SeriesOutput::Pdf).then(|| dir.join("serie-rapport.pdf"));
+            let info = io::ReportInfo { title: "Rapport de série".into(), image_name: String::new(), date: "2026-11-28".into() };
+            let plan = Plan { kind, items, tables: tables.clone(), info, brightness: 0.1, contrast: 0.2, filter: io::RotationFilter::Bicubic, pdf: pdf.clone() };
+            let mut got = vec![];
+            run_series_export(plan, |p| {
+                got.push(p);
+                true
+            });
+            // Une nouvelle par image (l'introuvable en échec), puis la fin, sans erreur d'écriture.
+            assert_eq!(got.len(), 5, "{kind:?}");
+            assert!(got[..3].iter().all(|p| matches!(p, Progress::Image(None))), "{kind:?}");
+            assert!(matches!(&got[3], Progress::Image(Some(_))));
+            assert!(matches!(&got[4], Progress::Done(None)));
+            for ((n, ..), (w, h)) in docs.iter().zip(expected) {
+                let out = dir.join(n.replace(".png", &format!("-mesures.{ext}")));
+                match kind {
+                    SeriesOutput::Svg => {
+                        let text = std::fs::read_to_string(&out).unwrap();
+                        let x = roxmltree::Document::parse(&text).expect("XML bien formé");
+                        let root = x.root_element();
+                        assert_eq!((root.attribute("width"), root.attribute("height")), (Some(w.to_string().as_str()), Some(h.to_string().as_str())), "{n}");
+                        assert!(x.descendants().any(|e| e.attribute("id") == Some("mesures")));
+                    }
+                    SeriesOutput::Png => assert_eq!(io::load_image(&out).unwrap().dimensions(), (w, h), "{n}"),
+                    SeriesOutput::Pdf => {}
+                }
+            }
+            if let Some(pdf) = pdf {
+                let bytes = std::fs::read(pdf).unwrap();
+                assert!(bytes.starts_with(b"%PDF-1.") && bytes.len() > 10_000, "{}", bytes.len());
+            }
+        }
+        // L'application fermée en route : l'export s'arrête à la première nouvelle.
+        let plan = Plan {
+            kind: SeriesOutput::Png,
+            items: (0..3).map(|k| Item { source: Source::Pixels(RgbaImage::new(4, 4)), doc: Document::new(), name: k.to_string(), out: dir.join(format!("x{k}.png")) }).collect(),
+            tables: vec![],
+            info: io::ReportInfo { title: String::new(), image_name: String::new(), date: String::new() },
+            brightness: 0.0,
+            contrast: 0.0,
+            filter: io::RotationFilter::Bicubic,
+            pdf: None,
+        };
+        let mut n = 0;
+        run_series_export(plan, |_| {
+            n += 1;
+            false
+        });
+        assert_eq!(n, 1);
+        assert!(dir.join("x0.png").exists() && !dir.join("x1.png").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

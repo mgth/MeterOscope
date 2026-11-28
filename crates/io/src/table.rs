@@ -2,7 +2,7 @@
 
 use meteroscope_i18n::tr;
 use meteroscope_core::groups::KindStats;
-use meteroscope_core::{Document, Quantity, Shape};
+use meteroscope_core::{Document, Quantity, Shape, series_groups, series_summary, series_summary_by_group};
 
 pub use meteroscope_core::measure::format_precise;
 
@@ -64,52 +64,69 @@ pub(crate) fn measurement_rows(doc: &Document) -> Vec<Vec<String>> {
 /// Cellules d'une ligne de statistiques : type, grandeur, unité, n, moyenne,
 /// écart-type, min, max. L'écart-type d'une seule valeur n'existe pas : « — ».
 pub(crate) fn stats_cells((kind, q, unit, s): &KindStats) -> Vec<String> {
-    let sd = if s.n < 2 { "—".to_owned() } else { format_precise(s.sd) };
     vec![
         kind.label().to_owned(),
         q.label().to_owned(),
         unit.clone(),
         s.n.to_string(),
         format_precise(s.mean),
-        sd,
+        s.std_dev().map_or_else(|| "—".to_owned(), format_precise),
         format_precise(s.min),
         format_precise(s.max),
     ]
 }
 
-/// Statistiques du document, découpées comme tous les tableaux les
-/// présentent : une seule section sans titre s'il n'y a aucun groupe, sinon
-/// une section par groupe (« sans groupe » en dernier). Sections vides omises.
-pub(crate) fn stats_sections(doc: &Document) -> Vec<(Option<String>, Vec<KindStats>)> {
-    if doc.groups().is_empty() {
-        let all = doc.summary();
+/// Statistiques d'un ou plusieurs documents (une image, ou toute une
+/// série), découpées comme tous les tableaux et le panneau les présentent :
+/// une seule section sans titre s'il n'y a aucun groupe, sinon une section
+/// par groupe (« sans groupe » en dernier). Sections vides omises.
+pub fn stats_sections(docs: &[&Document]) -> Vec<(Option<String>, Vec<KindStats>)> {
+    if series_groups(docs).is_empty() {
+        let all = series_summary(docs.iter().copied());
         return if all.is_empty() { vec![] } else { vec![(None, all)] };
     }
-    doc.summary_by_group()
+    series_summary_by_group(docs)
         .into_iter()
         .map(|(g, stats)| (Some(if g.is_empty() { tr!("group.ungrouped").to_owned() } else { g }), stats))
         .collect()
 }
 
-/// Bloc statistiques (par groupe s'il y en a) + échelle.
-fn stats_rows(doc: &Document) -> Vec<Vec<String>> {
+/// Bloc statistiques des tableaux CSV, pour une image comme pour toute la
+/// série : en-tête, sections par groupe, nombre de marqueurs, (série :
+/// nombre d'images), puis l'échelle — une seule ligne si toutes les images
+/// ont la même, sinon une par image, avec son nom.
+pub(crate) fn stats_rows(images: &[(String, &Document)], series: bool) -> Vec<Vec<String>> {
+    let docs: Vec<&Document> = images.iter().map(|(_, d)| *d).collect();
     let mut rows: Vec<Vec<String>> = vec![
         [tr!("stats.title"), tr!("table.quantity"), tr!("calib.unit"), "n", tr!("stats.mean"), tr!("stats.std_dev"), tr!("stats.min"), tr!("stats.max")]
             .map(str::to_owned)
             .to_vec(),
     ];
-    for (group, stats) in stats_sections(doc) {
+    for (group, stats) in stats_sections(&docs) {
         if let Some(g) = group {
             rows.push(vec![tr!("table.group").to_owned(), g]);
         }
         rows.extend(stats.iter().map(stats_cells));
     }
-    rows.push(vec![tr!("table.marker_count").to_owned(), doc.marker_count().to_string()]);
+    let markers: usize = docs.iter().map(|d| d.marker_count()).sum();
+    rows.push(vec![tr!("table.marker_count").to_owned(), markers.to_string()]);
+    if series {
+        rows.push(vec![tr!("table.image_count").to_owned(), images.len().to_string()]);
+    }
     rows.push(vec![]);
-    rows.push(match &doc.calibration.scale {
-        Some(s) => vec![tr!("panel.scale").to_owned(), format_precise(s.units_per_px), format!("{}/px", s.unit)],
-        None => vec![tr!("panel.scale").to_owned(), tr!("table.uncalibrated").to_owned()],
-    });
+    let scale = |doc: &Document| match &doc.calibration.scale {
+        Some(s) => vec![format_precise(s.units_per_px), format!("{}/px", s.unit)],
+        None => vec![tr!("table.uncalibrated").to_owned()],
+    };
+    let same = docs.windows(2).all(|w| w[0].calibration == w[1].calibration);
+    for (name, doc) in images.iter().take(if same { 1 } else { images.len() }) {
+        let mut row = vec![tr!("panel.scale").to_owned()];
+        if !same {
+            row.push(name.clone());
+        }
+        row.extend(scale(doc));
+        rows.push(row);
+    }
     rows
 }
 
@@ -144,7 +161,7 @@ pub fn csv_string(doc: &Document) -> String {
     };
     push(measurement_rows(doc));
     push(vec![vec![]]);
-    push(stats_rows(doc));
+    push(stats_rows(&[(String::new(), doc)], false));
     out
 }
 

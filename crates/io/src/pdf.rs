@@ -10,11 +10,18 @@
 //!
 //! L'image est l'image annotée de l'export PNG (même redressement, mêmes
 //! traits, mêmes étiquettes), réduite à 2400 pixels au plus.
+//!
+//! Le rapport de série ([`SeriesReport`]) met chaque image sur sa page,
+//! comme le rapport d'une image, puis une synthèse de toute la série. Il se
+//! construit image par image : chaque image annotée est compressée dès
+//! qu'elle est placée et ses pixels libérés, de sorte qu'une série de
+//! grandes photos ne tient jamais en mémoire toute décodée.
 
 use crate::fonts;
 use crate::render::text_width;
 use crate::rotate::RotationFilter;
 use crate::table::{format_precise, stats_cells, stats_sections};
+use krilla::image::Image as PdfImage;
 use anyhow::{Result, anyhow};
 use image::RgbaImage;
 use krilla::color::rgb;
@@ -80,7 +87,8 @@ enum Op {
     Text { x: f32, y: f32, size: f32, s: String, color: Rgb },
     Rect { x: f32, y: f32, w: f32, h: f32, color: Rgb },
     Line { x0: f32, y0: f32, x1: f32, y1: f32, color: Rgb },
-    Image { x: f32, y: f32, w: f32, h: f32 },
+    /// Image annotée n° `index` du rapport.
+    Image { x: f32, y: f32, w: f32, h: f32, index: usize },
 }
 
 /// Mise en page : les pages et la position courante.
@@ -224,39 +232,35 @@ fn annotated_image(image: &RgbaImage, doc: &Document, filter: RotationFilter) ->
     crate::render::render_view(image, doc, filter, MAX_IMAGE_PX)
 }
 
-/// Rapport PDF de l'image mesurée. `image` : l'image telle qu'affichée
-/// (réglages compris), non pivotée ; `filter` : filtre de redressement.
-pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, info: &ReportInfo) -> Result<Vec<u8>> {
-    let mut l = Layout::new();
-    let content_w = PAGE_W - 2.0 * MARGIN;
-
-    // En-tête.
-    l.text(MARGIN, l.y + 18.0, 20.0, info.title.clone(), INK);
-    l.y += 30.0;
-    let mut meta = vec![format!("{} : {}", tr!("report.date"), info.date)];
-    if !info.image_name.is_empty() {
-        meta.push(format!("{} : {}", tr!("report.image"), info.image_name));
-    }
-    meta.push(format!("{} × {} px", image.width(), image.height()));
-    for line in wrap(&meta.join("   ·   "), 10.0, content_w) {
+/// Lignes grises sous un titre (coupées à la largeur de la page).
+fn meta_lines(l: &mut Layout, s: &str) {
+    for line in wrap(s, 10.0, PAGE_W - 2.0 * MARGIN) {
         l.text(MARGIN, l.y + 10.0, 10.0, line, GREY);
         l.y += 14.0;
     }
-    let scale = match &doc.calibration.scale {
-        Some(s) => tr!("report.scale_value", value = format_precise(s.units_per_px), unit = s.unit),
-        None => tr!("table.uncalibrated").to_owned(),
-    };
-    l.text(MARGIN, l.y + 10.0, 10.0, format!("{} : {scale}", tr!("panel.scale")), GREY);
-    l.y += 14.0;
+}
+
+/// Échelle et redressement d'une image.
+fn scale_lines(l: &mut Layout, doc: &Document) {
+    scale_line(l, doc);
     if doc.rotation != 0.0 {
         let r = tr!("report.rotation", angle = meteroscope_core::measure::format_number(doc.rotation));
         l.text(MARGIN, l.y + 10.0, 10.0, r, GREY);
         l.y += 14.0;
     }
-    l.y += 8.0;
+}
 
-    // Image annotée, ajustée à la largeur et à ce qui reste de la page.
-    let annotated = annotated_image(image, doc, filter);
+fn scale_text(doc: &Document) -> String {
+    match &doc.calibration.scale {
+        Some(s) => tr!("report.scale_value", value = format_precise(s.units_per_px), unit = s.unit),
+        None => tr!("table.uncalibrated").to_owned(),
+    }
+}
+
+/// Place l'image annotée, ajustée à la largeur et à ce qui reste de la page,
+/// et la compresse aussitôt pour le PDF (ses pixels ne sont plus gardés).
+fn place_image(l: &mut Layout, images: &mut Vec<PdfImage>, annotated: RgbaImage) {
+    let content_w = PAGE_W - 2.0 * MARGIN;
     let (iw, ih) = (annotated.width() as f32, annotated.height() as f32);
     let max_h = BOTTOM - l.y;
     let k = (content_w / iw).min(max_h / ih);
@@ -264,11 +268,16 @@ pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, inf
     let x = MARGIN + (content_w - w) / 2.0;
     let y = l.y;
     l.ops().push(Op::Rect { x: x - 0.5, y: y - 0.5, w: w + 1.0, h: h + 1.0, color: RULE });
-    l.ops().push(Op::Image { x, y, w, h });
+    l.ops().push(Op::Image { x, y, w, h, index: images.len() });
+    let (pw, ph) = annotated.dimensions();
+    images.push(PdfImage::from_rgba8(annotated.into_raw(), pw, ph));
     l.y += h + 6.0;
+}
 
-    // Mesures (les annotations n'en sont pas).
-    heading(&mut l, tr!("report.measurements"));
+/// Tableau des mesures d'une image (les annotations n'en sont pas).
+fn measurements_section(l: &mut Layout, doc: &Document) {
+    let content_w = PAGE_W - 2.0 * MARGIN;
+    heading(l, tr!("report.measurements"));
     let rows: Vec<Vec<String>> = doc
         .measurements
         .iter()
@@ -280,10 +289,14 @@ pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, inf
         l.y += ROW_H;
     } else {
         let header = [tr!("table.name"), tr!("item.type"), tr!("table.group"), tr!("report.values")].map(str::to_owned);
-        table(&mut l, &[130.0, 85.0, 80.0, content_w - 295.0], &header, &rows, &[false; 4]);
+        table(l, &[130.0, 85.0, 80.0, content_w - 295.0], &header, &rows, &[false; 4]);
     }
+}
 
-    // Statistiques, par groupe s'il y en a.
+/// Statistiques d'une image ou de toute la série, par groupe s'il y en a
+/// (le même découpage que le CSV et le panneau), puis le nombre de marqueurs.
+fn stats_section(l: &mut Layout, docs: &[&Document]) {
+    let content_w = PAGE_W - 2.0 * MARGIN;
     let header = [
         tr!("item.type"),
         tr!("table.quantity"),
@@ -297,8 +310,8 @@ pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, inf
     .map(str::to_owned);
     let widths = [90.0, 75.0, 40.0, 30.0, 70.0, 70.0, 68.0, content_w - 443.0];
     let right = [false, false, false, true, true, true, true, true];
-    heading(&mut l, tr!("stats.title"));
-    let sections = stats_sections(doc);
+    heading(l, tr!("stats.title"));
+    let sections = stats_sections(docs);
     let any = !sections.is_empty();
     for (group, stats) in sections {
         if let Some(name) = group {
@@ -306,25 +319,127 @@ pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, inf
             l.text(MARGIN, l.y + 12.0, 10.5, name, INK);
             l.y += 17.0;
         }
-        table(&mut l, &widths, &header, &stats.iter().map(stats_cells).collect::<Vec<_>>(), &right);
+        table(l, &widths, &header, &stats.iter().map(stats_cells).collect::<Vec<_>>(), &right);
         l.y += 6.0;
     }
     if !any {
         l.text(MARGIN, l.y + 10.0, BODY, tr!("stats.empty"), GREY);
         l.y += ROW_H;
     }
-    let markers = doc.marker_count();
+    let markers: usize = docs.iter().map(|d| d.marker_count()).sum();
     if markers > 0 {
         l.ensure(ROW_H + 4.0);
         l.text(MARGIN, l.y + 12.0, BODY, format!("{} : {markers}", tr!("table.marker_count")), INK);
         l.y += ROW_H + 4.0;
     }
+}
 
-    render(&l, &annotated, info)
+/// Rapport PDF de l'image mesurée. `image` : l'image telle qu'affichée
+/// (réglages compris), non pivotée ; `filter` : filtre de redressement.
+pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, info: &ReportInfo) -> Result<Vec<u8>> {
+    let mut l = Layout::new();
+    let mut images = vec![];
+
+    // En-tête.
+    l.text(MARGIN, l.y + 18.0, 20.0, info.title.clone(), INK);
+    l.y += 30.0;
+    let mut meta = vec![format!("{} : {}", tr!("report.date"), info.date)];
+    if !info.image_name.is_empty() {
+        meta.push(format!("{} : {}", tr!("report.image"), info.image_name));
+    }
+    meta.push(format!("{} × {} px", image.width(), image.height()));
+    meta_lines(&mut l, &meta.join("   ·   "));
+    scale_lines(&mut l, doc);
+    l.y += 8.0;
+
+    place_image(&mut l, &mut images, annotated_image(image, doc, filter));
+    measurements_section(&mut l, doc);
+    stats_section(&mut l, &[doc]);
+    render(&l, &images, info)
+}
+
+/// Rapport PDF de toute une série, construit image par image : chaque image
+/// a sa page (titre, échelle, image annotée, mesures), comme le rapport
+/// d'une image ; [`SeriesReport::finish`] ajoute la synthèse de la série.
+pub struct SeriesReport {
+    l: Layout,
+    images: Vec<PdfImage>,
+    info: ReportInfo,
+    pages: usize,
+}
+
+impl SeriesReport {
+    /// `count` : nombre d'images de la série (affiché sous le titre).
+    pub fn new(info: ReportInfo, count: usize) -> SeriesReport {
+        let mut l = Layout::new();
+        l.text(MARGIN, l.y + 18.0, 20.0, info.title.clone(), INK);
+        l.y += 30.0;
+        meta_lines(&mut l, &format!("{} : {}   ·   {} : {count}", tr!("report.date"), info.date, tr!("table.image_count")));
+        l.y += 4.0;
+        SeriesReport { l, images: vec![], info, pages: 0 }
+    }
+
+    /// Ajoute la page d'une image. `image` : l'image telle qu'affichée
+    /// (perspective corrigée, réglages compris), non pivotée ; elle peut être
+    /// libérée dès le retour.
+    pub fn add_image(&mut self, name: &str, image: &RgbaImage, doc: &Document, filter: RotationFilter) {
+        let l = &mut self.l;
+        if self.pages > 0 {
+            l.new_page();
+        }
+        self.pages += 1;
+        for line in wrap(name, 15.0, PAGE_W - 2.0 * MARGIN) {
+            l.text(MARGIN, l.y + 15.0, 15.0, line, INK);
+            l.y += 20.0;
+        }
+        meta_lines(l, &format!("{} × {} px", image.width(), image.height()));
+        scale_lines(l, doc);
+        l.y += 6.0;
+        place_image(l, &mut self.images, annotated_image(image, doc, filter));
+        measurements_section(l, doc);
+    }
+
+    /// Termine le rapport : synthèse de toute la série (`images` : nom et
+    /// document de chaque image, y compris celles dont la page manque).
+    pub fn finish(mut self, images: &[(String, &Document)]) -> Result<Vec<u8>> {
+        self.summary(images);
+        render(&self.l, &self.images, &self.info)
+    }
+
+    /// Pages de synthèse : nombre d'images, échelle(s), statistiques de
+    /// toute la série (par groupe s'il y en a).
+    fn summary(&mut self, images: &[(String, &Document)]) {
+        let l = &mut self.l;
+        if self.pages > 0 {
+            l.new_page();
+        }
+        l.text(MARGIN, l.y + 15.0, 15.0, tr!("report.series_summary"), INK);
+        l.y += 20.0;
+        meta_lines(l, &format!("{} : {}", tr!("table.image_count"), images.len()));
+        let docs: Vec<&Document> = images.iter().map(|(_, d)| *d).collect();
+        if docs.windows(2).all(|w| w[0].calibration == w[1].calibration) {
+            if let Some(d) = docs.first() {
+                scale_line(l, d);
+            }
+        } else {
+            heading(l, tr!("panel.scale"));
+            let content_w = PAGE_W - 2.0 * MARGIN;
+            let rows: Vec<Vec<String>> = images.iter().map(|(n, d)| vec![n.clone(), scale_text(d)]).collect();
+            let header = [tr!("table.image"), tr!("panel.scale")].map(str::to_owned);
+            table(l, &[content_w - 200.0, 200.0], &header, &rows, &[false, false]);
+        }
+        stats_section(l, &docs);
+    }
+}
+
+/// Ligne « Échelle : … ».
+fn scale_line(l: &mut Layout, doc: &Document) {
+    l.text(MARGIN, l.y + 10.0, 10.0, format!("{} : {}", tr!("panel.scale"), scale_text(doc)), GREY);
+    l.y += 14.0;
 }
 
 /// Écrit les pages avec krilla.
-fn render(l: &Layout, annotated: &RgbaImage, info: &ReportInfo) -> Result<Vec<u8>> {
+fn render(l: &Layout, images: &[PdfImage], info: &ReportInfo) -> Result<Vec<u8>> {
     let mut document = krilla::Document::new();
     document.set_metadata(
         krilla::metadata::Metadata::new()
@@ -332,7 +447,6 @@ fn render(l: &Layout, annotated: &RgbaImage, info: &ReportInfo) -> Result<Vec<u8
             .creator("MeterOscope".to_owned())
             .language(meteroscope_i18n::language().tag.to_owned()),
     );
-    let image = krilla::image::Image::from_rgba8(annotated.as_raw().clone(), annotated.width(), annotated.height());
     let mut kfonts: HashMap<usize, Font> = HashMap::new();
     let total = l.pages.len();
     for (no, ops) in l.pages.iter().enumerate() {
@@ -394,9 +508,9 @@ fn render(l: &Layout, annotated: &RgbaImage, info: &ReportInfo) -> Result<Vec<u8
                         surface.draw_path(&p);
                     }
                 }
-                Op::Image { x, y, w, h } => {
+                Op::Image { x, y, w, h, index } => {
                     surface.push_transform(&Transform::from_translate(*x, *y));
-                    if let Some(size) = Size::from_wh(*w, *h) {
+                    if let (Some(size), Some(image)) = (Size::from_wh(*w, *h), images.get(*index)) {
                         surface.draw_image(image.clone(), size);
                     }
                     surface.pop();
@@ -467,5 +581,118 @@ mod tests {
         reference.scale_bar.visible = false;
         let f = RotationFilter::Bicubic;
         assert!(annotated_image(&img, &doc, f) == annotated_image(&img, &reference, f), "valeurs recalculées sur l'image réduite");
+    }
+
+    /// Textes de chaque page.
+    fn page_texts(l: &Layout) -> Vec<Vec<String>> {
+        l.pages.iter().map(|p| p.iter().filter_map(|op| if let Op::Text { s, .. } = op { Some(s.clone()) } else { None }).collect()).collect()
+    }
+
+    /// Rapport de série : trois images de tailles différentes (une plus
+    /// grande que la limite, une redressée), sans puis avec groupes.
+    #[test]
+    fn rapport_de_serie_tailles_differentes() {
+        use meteroscope_core::Pt;
+        meteroscope_i18n::set_language("fr");
+        let sizes = [(400u32, 300u32), (300, 700), (3000, 1200)];
+        for grouped in [false, true] {
+            let mut docs: Vec<Document> = vec![];
+            for (k, (w, _)) in sizes.iter().enumerate() {
+                let mut d = Document::new();
+                let a = d.add(Shape::Length { a: Pt::new(10., 10.), b: Pt::new(*w as f64 / 2.0, 10.) });
+                let b = d.add(Shape::Length { a: Pt::new(10., 20.), b: Pt::new(10., 60. + k as f64 * 10.0) });
+                d.calibration.set_from_reference(100.0, 10.0, "mm");
+                if grouped {
+                    d.set_group(&[a], "Pièce A");
+                    if k == 1 {
+                        d.set_group(&[b], "Pièce B");
+                    }
+                }
+                docs.push(d);
+            }
+            docs[2].rotation = 7.5;
+            let names = ["a.jpg", "b.jpg", "c.jpg"];
+            let info = ReportInfo { title: "Rapport de série".into(), image_name: String::new(), date: "2026-11-28".into() };
+            let mut r = SeriesReport::new(info, 3);
+            for ((name, (w, h)), doc) in names.iter().zip(sizes).zip(&docs) {
+                r.add_image(name, &RgbaImage::from_pixel(w, h, image::Rgba([90, 90, 90, 255])), doc, RotationFilter::Bicubic);
+            }
+            // Une image par page, chacune à ses proportions, réduite au besoin.
+            assert_eq!(r.images.len(), 3);
+            // Page de chaque image (une image haute remplit la sienne : ses
+            // mesures passent à la suivante, comme au rapport d'une image).
+            let texts = page_texts(&r.l);
+            let mut image_pages = vec![];
+            for (no, page) in r.l.pages.iter().enumerate() {
+                for op in page {
+                    if let Op::Image { w, h, index, .. } = op {
+                        let (pw, ph) = r.images[*index].size();
+                        assert!((w / h - pw as f32 / ph as f32).abs() < 1e-3, "image {index} : proportions");
+                        assert!(pw.max(ph) <= MAX_IMAGE_PX);
+                        image_pages.push((*index, no));
+                    }
+                }
+            }
+            assert_eq!(image_pages.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
+            assert!(image_pages.windows(2).all(|w| w[0].1 < w[1].1), "une page par image : {image_pages:?}");
+            assert_eq!(r.images[2].size().0, MAX_IMAGE_PX, "réduite : {:?}", r.images[2].size());
+            assert!(texts[0].contains(&"Rapport de série".to_owned()));
+            for ((k, page), name) in image_pages.iter().zip(names) {
+                let t = &texts[*page];
+                assert!(t.contains(&name.to_string()), "image {k} : {t:?}");
+                assert!(t.iter().any(|x| x.starts_with("Échelle : 1 px = 0,1 mm")));
+            }
+            let last = &texts[image_pages[2].1];
+            assert!(last.contains(&"Image redressée de 7,50°".to_owned()), "{last:?}");
+            assert!(last.contains(&"3000 × 1200 px".to_owned()));
+            let before_summary = r.l.pages.len();
+
+            let tables: Vec<(String, &Document)> = names.iter().map(|n| n.to_string()).zip(&docs).collect();
+            r.summary(&tables);
+            let summary: Vec<String> = page_texts(&r.l)[before_summary..].concat();
+            assert_eq!(summary[0], "Synthèse de la série");
+            assert!(summary.contains(&"Nombre d'images : 3".to_owned()), "{summary:?}");
+            assert!(summary.contains(&"Échelle : 1 px = 0,1 mm".to_owned()));
+            // Les cellules de statistiques sont celles du CSV de la série.
+            let docs_ref: Vec<&Document> = docs.iter().collect();
+            for (group, stats) in stats_sections(&docs_ref) {
+                assert_eq!(group.is_some(), grouped);
+                if let Some(g) = group {
+                    assert!(summary.contains(&g), "{g} absent");
+                }
+                for cells in stats.iter().map(stats_cells) {
+                    assert!(summary.windows(cells.len()).any(|w| w == cells.as_slice()), "ligne absente : {cells:?}\n{summary:?}");
+                }
+            }
+            if grouped {
+                // « Pièce B » n'a qu'une valeur : pas d'écart-type.
+                let b = summary.iter().position(|t| t == "Pièce B").unwrap();
+                assert!(summary[b..].contains(&"—".to_owned()));
+                assert!(summary.contains(&"Sans groupe".to_owned()));
+            } else {
+                assert!(!summary.contains(&"—".to_owned()) && !summary.contains(&"Sans groupe".to_owned()));
+                // Six longueurs sur les trois images, dans une seule ligne.
+                assert!(summary.windows(4).any(|w| w == ["Longueur", "Longueur", "mm", "6"]), "{summary:?}");
+            }
+            let pdf = r.finish(&tables).unwrap();
+            assert!(pdf.starts_with(b"%PDF-1.") && pdf.windows(5).rev().take(64).any(|w| w == b"%%EOF"));
+        }
+    }
+
+    /// Échelles différentes d'une image à l'autre : un tableau image → échelle.
+    #[test]
+    fn synthese_echelles_differentes() {
+        meteroscope_i18n::set_language("fr");
+        let mut a = Document::new();
+        a.calibration.set_from_reference(100.0, 10.0, "mm");
+        let b = Document::new();
+        let info = ReportInfo { title: "t".into(), image_name: String::new(), date: "d".into() };
+        let mut r = SeriesReport::new(info, 2);
+        r.summary(&[("a.jpg".into(), &a), ("b.jpg".into(), &b)]);
+        let t = page_texts(&r.l).concat();
+        let i = t.iter().position(|s| s == "a.jpg").unwrap();
+        assert_eq!(t[i + 1], "1 px = 0,1 mm");
+        assert!(t.iter().any(|s| s.starts_with("non étalonnée")), "{t:?}");
+        assert!(t.contains(&"Elles apparaîtront ici dès la première mesure.".to_owned()));
     }
 }
