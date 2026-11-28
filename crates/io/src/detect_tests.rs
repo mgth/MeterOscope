@@ -366,13 +366,19 @@ fn zone_vide() {
     // Zone aplatie mais longue : sans pixel, réduite ou non, trous gardés
     // ou bouchés, la détection est vide au lieu d'échouer.
     let img = RgbaImage::from_pixel(64, 2000, image::Rgba([200, 200, 200, 255]));
-    let zone = [Pt::new(10., 10.), Pt::new(10., 1810.), Pt::new(10., 1810.), Pt::new(10., 10.)];
-    for fill_holes in [true, false] {
-        for side in [1600, u32::MAX] {
-            let p = prepare(&img, Some(&zone), side, true);
-            assert!(p.is_empty());
-            let d = detect(&p, &DetectParams { fill_holes, ..Default::default() }, true);
-            assert!(d.objects.is_empty() && d.rejected == 0);
+    // À une abscisse non entière aussi : l'arrondi des bornes ne crée pas de colonne.
+    for x in [10., 10.25] {
+        let zone = [Pt::new(x, 10.), Pt::new(x, 1810.), Pt::new(x, 1810.), Pt::new(x, 10.)];
+        for fill_holes in [true, false] {
+            for side in [1600, u32::MAX] {
+                let p = prepare(&img, Some(&zone), side, true);
+                assert!(p.is_empty());
+                let d = detect(&p, &DetectParams { fill_holes, ..Default::default() }, true);
+                assert!(d.objects.is_empty() && d.rejected == 0);
+            }
         }
     }
+    // Zone fine mais non vide : ses pixels restent pris.
+    let zone = [Pt::new(10.25, 10.), Pt::new(10.75, 10.), Pt::new(10.75, 1810.), Pt::new(10.25, 1810.)];
+    assert!(!prepare(&img, Some(&zone), u32::MAX, false).is_empty());
 }

@@ -17,7 +17,7 @@
 
 use image::RgbaImage;
 use meteroscope_core::Pt;
-use meteroscope_core::geometry::point_in_polygon;
+use meteroscope_core::geometry::{point_in_polygon, polygon_area};
 use std::sync::mpsc;
 
 /// Nombre maximal de fils de calcul.
@@ -107,6 +107,11 @@ pub struct Detection {
 /// Rectangle entier `(x0, y0, w, h)` de l'image couvrant la zone.
 fn zone_bounds(img_w: u32, img_h: u32, zone: Option<&[Pt]>) -> (u32, u32, u32, u32) {
     let Some(z) = zone.filter(|z| z.len() >= 3) else { return (0, 0, img_w, img_h) };
+    // Zone d'aire nulle (rectangle aplati, même à une abscisse non entière) :
+    // aucun pixel, avant que l'arrondi des bornes n'en fasse une colonne.
+    if polygon_area(z).abs() < 1e-9 {
+        return (0, 0, 0, 0);
+    }
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for p in z {
         x0 = x0.min(p.x);

@@ -319,13 +319,19 @@ mod tests {
         assert_eq!(view.shown.map(|s| s.1), Some(0));
         assert!(!view.can_add());
 
-        // Même zone aplatie, mais assez longue pour que l'aperçu soit réduit :
-        // « Ajouter » reste grisé.
+        // Même zone aplatie, assez longue pour qu'une zone de cette hauteur
+        // soit réduite : « Ajouter » reste grisé.
         let img = RgbaImage::new(64, 2000);
         let mut doc = Document::new();
         doc.add(Shape::Rect { a: Pt::new(10., 10.), b: Pt::new(10., 1810.), angle: 0.0 });
         view.update_preview(&ctx, &img, zone_of(&doc).map(|z| z.1));
-        assert!(view.prep.as_ref().unwrap().1.scale > 1);
+        assert!(view.prep.as_ref().unwrap().1.is_empty());
+        assert!(!view.can_add());
+
+        // Même rectangle à une abscisse non entière (arrondi des bornes).
+        let mut doc = Document::new();
+        doc.add(Shape::Rect { a: Pt::new(10.25, 10.), b: Pt::new(10.25, 1810.), angle: 0.0 });
+        view.update_preview(&ctx, &img, zone_of(&doc).map(|z| z.1));
         assert!(!view.can_add());
 
         // Zone non vide et aperçu réduit, sans objet visible : le calcul
