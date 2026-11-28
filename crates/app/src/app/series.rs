@@ -30,6 +30,8 @@ use std::sync::mpsc::{Receiver, channel};
 
 /// Hauteur des vignettes de la bande.
 const THUMB_H: f32 = 64.0;
+/// Hauteur maximale du tableau des statistiques de série (panneau des mesures).
+const SERIES_STATS_MAX_H: f32 = 180.0;
 /// Taille de l'image de remplacement quand celle d'origine est inconnue.
 const PLACEHOLDER: (u32, u32) = (1600, 1200);
 
@@ -1113,7 +1115,9 @@ impl MeterOscopeApp {
                 }
                 let number = meteroscope_core::measure::format_number;
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                egui::ScrollArea::horizontal().id_salt("meteroscope_stats_serie_defilement").show(ui, |ui| {
+                // Hauteur bornée : avec des groupes, le tableau grandit et
+                // recouvrirait le panneau des mesures ; il défile.
+                egui::ScrollArea::both().max_height(SERIES_STATS_MAX_H).id_salt("meteroscope_stats_serie_defilement").show(ui, |ui| {
                     egui::Grid::new("meteroscope_stats_serie_grille").num_columns(6).spacing([8.0, 2.0]).show(ui, |ui| {
                         for h in ["", "n", tr!("stats.mean"), tr!("stats.std_dev"), tr!("stats.min"), tr!("stats.max")] {
                             ui.label(RichText::new(h).small().weak());
