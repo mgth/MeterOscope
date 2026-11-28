@@ -290,9 +290,11 @@ fn changer_la_couleur() {
     harness.get_by_label("Couleur").click();
     harness.run();
     // La palette s'ouvre : 8 pastilles ; on prend la dernière (blanc).
-    let choices: Vec<_> = harness.get_all_by_label_contains("Couleur ").collect();
-    assert_eq!(choices.len(), meteroscope_core::PALETTE.len());
-    choices.last().unwrap().click();
+    let n = meteroscope_core::PALETTE.len();
+    for i in 1..=n {
+        harness.get_by_label(&format!("Couleur {i}"));
+    }
+    harness.get_by_label(&format!("Couleur {n}")).click();
     harness.run();
     let after = harness.state().doc.get(a).unwrap().color;
     assert_ne!(before, after);
@@ -607,4 +609,128 @@ fn selection_multiple_survit_a_une_edition() {
     harness.state_mut().doc.get_mut(a).unwrap().name = "Bord".into();
     harness.run();
     assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), vec![a, c]);
+}
+
+#[test]
+fn ctrl_a_selectionne_tout_sauf_dans_un_champ() {
+    meteroscope_i18n::set_language("fr");
+    let mut doc = Document::new();
+    let ids: Vec<u64> = (1..=4).map(|i| doc.add(length(i as f64 * 10.0))).collect();
+    doc.selected = Some(ids[1]);
+    let mut harness = panel_harness(doc);
+    harness.run();
+    let undo_before = count_undo(&harness.state().doc);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    harness.run();
+    let sel = meteroscope_panels::selection(&harness.ctx, &harness.state().doc);
+    assert_eq!(sel, ids);
+    // La mesure principale ne change pas ; sélectionner n'est pas une modification.
+    assert_eq!(harness.state().doc.selected, Some(ids[1]));
+    assert_eq!(count_undo(&harness.state().doc), undo_before);
+    harness.get_by_label_contains("4 sélectionnées");
+    // Un clic simple revient à une seule mesure.
+    harness.get_by_role_and_label(egui::Role::Button, "Longueur 3").click();
+    harness.run();
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), vec![ids[2]]);
+
+    // Champ de texte (renommage par double-clic) au focus : Ctrl+A reste au champ.
+    harness.get_by_role_and_label(egui::Role::Button, "Longueur 3").click();
+    harness.step();
+    harness.get_by_role_and_label(egui::Role::Button, "Longueur 3").click();
+    harness.run();
+    assert!(harness.ctx.egui_wants_keyboard_input());
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    harness.run();
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), vec![ids[2]]);
+}
+
+#[test]
+fn ctrl_d_et_menu_dupliquent_en_un_pas() {
+    meteroscope_i18n::set_language("fr");
+    let mut doc = Document::new();
+    let a = doc.add(length(10.0));
+    let b = doc.add(length(20.0));
+    let c = doc.add(length(30.0));
+    doc.set_color(&[a], [10, 20, 30]);
+    doc.set_group(&[a, c], "Pièce");
+    doc.selected = Some(a);
+    let mut harness = panel_harness(doc);
+    harness.run();
+
+    // Une mesure : Ctrl+D la copie (décalée), la copie devient la sélection.
+    let undo_before = count_undo(&harness.state().doc);
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::D);
+    harness.run();
+    let d = &harness.state().doc;
+    assert_eq!(d.measurements.len(), 4);
+    let copy = d.measurements.last().unwrap().clone();
+    assert_eq!((copy.name.as_str(), copy.color, copy.group.as_str()), ("Longueur 4", [10, 20, 30], "Pièce"));
+    assert_eq!(copy.shape, Shape::Length { a: Pt::new(10.0, 10.0), b: Pt::new(20.0, 10.0) });
+    assert_eq!(d.selected, Some(copy.id));
+    assert_eq!(count_undo(d), undo_before + 1);
+    assert!(harness.state_mut().doc.undo());
+    harness.run();
+    assert_eq!(harness.state().doc.measurements.len(), 3);
+
+    // Sélection multiple : toutes copiées d'un coup, les copies sélectionnées.
+    harness.get_by_role_and_label(egui::Role::Button, "Longueur 2").click();
+    harness.run();
+    harness.get_by_role_and_label(egui::Role::Button, "Longueur 3").click_modifiers(egui::Modifiers::COMMAND);
+    harness.run();
+    let undo_before = count_undo(&harness.state().doc);
+    harness.get_by_role_and_label(egui::Role::Button, "Dupliquer").click();
+    harness.run();
+    let d = &harness.state().doc;
+    assert_eq!(d.measurements.len(), 5);
+    let copies: Vec<u64> = d.measurements[3..].iter().map(|m| m.id).collect();
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, d), copies);
+    assert_eq!(d.get(copies[0]).unwrap().name, "Longueur 5");
+    assert_eq!(count_undo(d), undo_before + 1);
+    assert!(d.get(b).is_some());
+
+    // Menu contextuel d'une ligne hors de la sélection : elle seule.
+    harness.get_by_role_and_label(egui::Role::Button, "Longueur 1").click_secondary();
+    harness.run();
+    harness.get_by_label_contains("Dupliquer  (Ctrl+D)").click();
+    harness.run();
+    let d = &harness.state().doc;
+    assert_eq!(d.measurements.len(), 6);
+    assert_eq!(d.measurements.last().unwrap().color, [10, 20, 30]);
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, d), vec![d.measurements.last().unwrap().id]);
+}
+
+#[test]
+fn couleur_libre_a_cote_de_la_palette() {
+    meteroscope_i18n::set_language("fr");
+    let mut doc = Document::new();
+    let a = doc.add(length(10.0));
+    let mut harness = panel_harness(doc);
+    harness.run();
+    harness.get_by_label("Couleur").click();
+    harness.run();
+    // La palette et le sélecteur libre sont dans la même fenêtre.
+    harness.get_by_label("Couleur libre");
+    // Un clic dans le sélecteur ne ferme pas la fenêtre ; il change la couleur.
+    let undo_before = count_undo(&harness.state().doc);
+    let before = harness.state().doc.get(a).unwrap().color;
+    let label = harness.get_by_label("Couleur libre").rect();
+    // Le carré saturation × luminosité est sous l'étiquette.
+    let target = egui::pos2(label.left() + 40.0, label.bottom() + 50.0);
+    harness.drag_at(target);
+    harness.run();
+    harness.hover_at(target + egui::vec2(30.0, 10.0));
+    harness.run();
+    harness.drop_at(target + egui::vec2(30.0, 10.0));
+    harness.run();
+    let after = harness.state().doc.get(a).unwrap().color;
+    assert_ne!(before, after, "le sélecteur doit changer la couleur");
+    assert!(!meteroscope_core::PALETTE.contains(&after));
+    // Tout le réglage s'annule en un pas.
+    assert_eq!(count_undo(&harness.state().doc), undo_before + 1);
+    harness.get_by_label("Couleur libre");
+    // Choisir dans la palette ferme la fenêtre.
+    harness.get_by_label("Couleur 1").click();
+    harness.run();
+    assert_eq!(harness.state().doc.get(a).unwrap().color, meteroscope_core::PALETTE[0]);
+    assert!(harness.query_by_label("Couleur libre").is_none());
 }

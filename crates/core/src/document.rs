@@ -267,16 +267,26 @@ impl Document {
         self.set_perspective(Some(p), scale)
     }
 
+    /// Nouvel identifiant et nom suivant le compteur du type `kind` (« Longueur 3 »).
+    fn next_name(&mut self, kind: ShapeKind) -> (u64, String) {
+        self.next_id += 1;
+        let n = self.counters.entry(kind).or_insert(0);
+        *n += 1;
+        (self.next_id, format!("{} {}", kind.label(), n))
+    }
+
+    /// Couleur attribuée d'office aux mesures du type `kind`.
+    fn kind_color(kind: ShapeKind) -> [u8; 3] {
+        PALETTE[ShapeKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) % PALETTE.len()]
+    }
+
     /// Ajoute une mesure (nom et couleur automatiques), la sélectionne et renvoie son id.
     pub fn add(&mut self, shape: Shape) -> u64 {
         self.checkpoint();
-        self.next_id += 1;
-        let id = self.next_id;
         let kind = shape.kind();
-        let n = self.counters.entry(kind).or_insert(0);
-        *n += 1;
-        let color = PALETTE[ShapeKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) % PALETTE.len()];
-        self.measurements.push(Measurement { id, name: format!("{} {}", kind.label(), n), shape, color, visible: true, group: String::new() });
+        let (id, name) = self.next_name(kind);
+        let color = Self::kind_color(kind);
+        self.measurements.push(Measurement { id, name, shape, color, visible: true, group: String::new() });
         self.selected = Some(id);
         id
     }
@@ -292,16 +302,41 @@ impl Document {
         self.checkpoint();
         let mut ids = vec![];
         for shape in shapes {
-            self.next_id += 1;
             let kind = shape.kind();
-            let n = self.counters.entry(kind).or_insert(0);
-            *n += 1;
-            let color = PALETTE[ShapeKind::ALL.iter().position(|k| *k == kind).unwrap_or(0) % PALETTE.len()];
-            let name = format!("{} {}", kind.label(), n);
-            self.measurements.push(Measurement { id: self.next_id, name, shape, color, visible: true, group: String::new() });
-            ids.push(self.next_id);
+            let (id, name) = self.next_name(kind);
+            let color = Self::kind_color(kind);
+            self.measurements.push(Measurement { id, name, shape, color, visible: true, group: String::new() });
+            ids.push(id);
         }
         ids
+    }
+
+    /// Duplique les mesures `ids` en un seul pas d'annulation : chaque copie
+    /// est décalée de `(dx, dy)` pixels image, garde la couleur, le groupe et
+    /// la visibilité de l'original, et prend le nom suivant du compteur de
+    /// son type. Les copies sont ajoutées en fin de liste, dans l'ordre du
+    /// document ; la sélection passe à la copie de la mesure sélectionnée
+    /// (sinon à la dernière copie). Renvoie les ids des copies.
+    pub fn duplicate(&mut self, ids: &[u64], dx: f64, dy: f64) -> Vec<u64> {
+        let originals: Vec<Measurement> = self.measurements.iter().filter(|m| ids.contains(&m.id)).cloned().collect();
+        if originals.is_empty() {
+            return vec![];
+        }
+        self.checkpoint();
+        let mut copies = vec![];
+        let mut selected = None;
+        for m in originals {
+            let (id, name) = self.next_name(m.shape.kind());
+            let mut shape = m.shape;
+            shape.translate(dx, dy);
+            if self.selected == Some(m.id) {
+                selected = Some(id);
+            }
+            self.measurements.push(Measurement { id, name, shape, ..m });
+            copies.push(id);
+        }
+        self.selected = selected.or(copies.last().copied());
+        copies
     }
 
     pub fn remove(&mut self, id: u64) -> bool {
@@ -412,6 +447,44 @@ mod tests {
         // La numérotation continue après la série.
         let next = d.add(tri(0.));
         assert_eq!(d.get(next).unwrap().name, "Surface 302");
+    }
+
+    #[test]
+    fn duplication_un_seul_annuler() {
+        meteroscope_i18n::set_language("fr");
+        let mut d = Document::new();
+        let a = d.add(Shape::Length { a: Pt::new(0., 0.), b: Pt::new(3., 4.) });
+        let c = d.add(Shape::Circle { center: Pt::new(10., 10.), edge: Pt::new(12., 10.) });
+        let b = d.add(Shape::Length { a: Pt::new(5., 5.), b: Pt::new(6., 6.) });
+        d.set_color(&[a], [1, 2, 3]);
+        d.set_group(&[a, b], "pièce");
+        d.set_visible(&[b], false);
+        d.selected = Some(a);
+        let before = d.measurements.clone();
+        assert!(d.duplicate(&[], 1., 1.).is_empty() && d.duplicate(&[999], 1., 1.).is_empty());
+        let copies = d.duplicate(&[b, a], 2., 3.);
+        assert_eq!(copies.len(), 2);
+        let (ca, cb) = (d.get(copies[0]).unwrap().clone(), d.get(copies[1]).unwrap().clone());
+        // Ordre du document, noms au compteur, couleur, groupe et visibilité gardés.
+        assert_eq!((ca.name.as_str(), cb.name.as_str()), ("Longueur 3", "Longueur 4"));
+        assert_eq!((ca.color, ca.group.as_str(), ca.visible), ([1, 2, 3], "pièce", true));
+        assert_eq!((cb.color, cb.group.as_str(), cb.visible), (d.get(b).unwrap().color, "pièce", false));
+        assert_eq!(ca.shape, Shape::Length { a: Pt::new(2., 3.), b: Pt::new(5., 7.) });
+        assert_eq!(d.selected, Some(copies[0]));
+        assert!(d.get(c).is_some() && d.measurements.len() == 5);
+        // Un seul Ctrl+Z défait la duplication ; Ctrl+Y la refait.
+        assert!(d.undo());
+        assert_eq!(d.measurements, before);
+        // La copie sélectionnée a disparu : plus de sélection (comme après l'annulation d'un ajout).
+        assert_eq!(d.selected, None);
+        assert!(d.redo());
+        assert_eq!(d.measurements.len(), 5);
+        // Une couleur hors palette passe telle quelle dans le projet (JSON).
+        let back: Document = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!(back.get(copies[0]).unwrap().color, [1, 2, 3]);
+        // Le compteur continue après les copies.
+        let next = d.add(Shape::Length { a: Pt::new(0., 0.), b: Pt::new(1., 0.) });
+        assert_eq!(d.get(next).unwrap().name, "Longueur 5");
     }
 
     #[test]
