@@ -46,7 +46,17 @@
   boîte de confirmation.
 - Exports SVG (image intégrée ou liée) et rapport PDF (image, échelle, tableau, statistiques).
 - Fichiers récents, dernier dossier, unité, nombre de décimales et taille de la fenêtre retenus
-  d'un lancement à l'autre.
+  d'un lancement à l'autre, comme les derniers réglages du profil d'intensité. Toutes les
+  préférences sont désormais dans un seul fichier `settings.json` ; les anciens fichiers
+  (`language`, `rotation_filter`, `scale_presets.json`, `tool_groups.json`, `reticle`, `camera`)
+  y sont repris au premier lancement.
+- Fermer la fenêtre ne perd rien, sans boîte de confirmation : le travail en cours (série, mesures,
+  échelles, captures et collages) est sauvegardé à la fermeture et toutes les quelques secondes,
+  puis repris au lancement suivant, toujours marqué « non enregistré » s'il l'était. Lancer avec
+  un fichier ouvre ce fichier ; la session reste proposée dans le menu Ouvrir (« Sessions
+  précédentes »), comme un travail non enregistré que l'on a remplacé.
+- Fenêtre des raccourcis clavier (F1) et « À propos » (version, licence, dépôt), par le bouton « ? »
+  de la barre d'état.
 
 ### Corrections
 

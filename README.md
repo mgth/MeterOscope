@@ -42,6 +42,7 @@ JSON, l'anglais sert de référence).
 | Ctrl+E | Exporter le CSV |
 | Ctrl+Z / Ctrl+Y (ou Ctrl+Maj+Z) | Annuler / rétablir (ajouts d'images et nouveau travail compris) |
 | Ctrl+0 / Ctrl+1 | Ajuster à la fenêtre / taille réelle |
+| F1 | Fenêtre des raccourcis clavier (liste complète, tirée des raccourcis de l'application) |
 | Page préc. / Page suiv. | Image précédente / suivante de la série |
 | Échap | Annuler le tracé, revenir à la sélection |
 | Suppr | Supprimer les mesures sélectionnées |

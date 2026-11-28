@@ -1,13 +1,13 @@
 //! Réticule superposé au flux caméra : croix centrale, et au choix cercles
 //! concentriques ou grille, gradués dans l'unité de l'échelle. Purement
-//! visuel (jamais enregistré comme mesure) ; le choix est mémorisé.
+//! visuel (jamais enregistré comme mesure) ; le choix est mémorisé dans les
+//! réglages (`settings`).
 
 use egui::{Align2, Color32, FontId, Painter, Pos2, Stroke};
 use meteroscope_canvas::Canvas;
 use meteroscope_core::measure::format_number;
 use meteroscope_core::{Calibration, Pt};
 use meteroscope_i18n::tr;
-use std::path::PathBuf;
 
 /// Écart visé entre deux graduations, en pixels écran.
 const TARGET_SPACING: f32 = 80.0;
@@ -39,7 +39,7 @@ impl Reticle {
         }
     }
 
-    fn id(self) -> &'static str {
+    pub fn id(self) -> &'static str {
         match self {
             Reticle::Off => "off",
             Reticle::Cross => "cross",
@@ -48,23 +48,9 @@ impl Reticle {
         }
     }
 
-    fn from_id(id: &str) -> Option<Self> {
+    pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|r| r.id() == id)
     }
-}
-
-fn pref_file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("meteroscope").join("reticle"))
-}
-
-pub fn load() -> Reticle {
-    let saved = pref_file().and_then(|f| std::fs::read_to_string(f).ok());
-    saved.as_deref().map(str::trim).and_then(Reticle::from_id).unwrap_or_default()
-}
-
-pub fn save(r: Reticle) {
-    let Some(file) = pref_file() else { return };
-    let _ = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, r.id()));
 }
 
 /// Plus petite valeur « ronde » (1, 2 ou 5 × 10ⁿ) supérieure ou égale à `v`.

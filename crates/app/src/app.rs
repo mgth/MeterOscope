@@ -3,7 +3,7 @@
 use meteroscope_i18n::tr;
 use crate::camera_view::CameraView;
 use crate::detect_view::DetectView;
-use egui::{Align, Color32, ColorImage, Key, KeyboardShortcut, Layout, Modifiers, RichText, TextureHandle, TextureOptions, Ui};
+use egui::{Align, Color32, ColorImage, Layout, RichText, TextureHandle, TextureOptions, Ui};
 use image::RgbaImage;
 use meteroscope_canvas::Canvas;
 use meteroscope_core::{Document, Orientation, Tool};
@@ -15,10 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+mod autosave;
 mod live;
 mod export;
 mod series;
+pub(crate) use autosave::WorkMarks;
 pub(crate) use series::SeriesState;
+#[cfg(test)]
+mod shell_tests;
 #[cfg(test)]
 mod undo_tests;
 #[cfg(test)]
@@ -85,8 +89,14 @@ pub struct MeterOscopeApp {
     /// Échelle du travail précédent : celle de la première image du suivant
     /// si « garder l'échelle pour l'image suivante » est cochée.
     kept_scale: meteroscope_core::Calibration,
-    /// Réglages retenus d'un lancement à l'autre (récents, unité, décimales).
+    /// Réglages retenus d'un lancement à l'autre (récents, unité, décimales…).
     settings: crate::settings::Settings,
+    /// Sauvegarde automatique de la session (filet de sécurité de la fermeture).
+    autosave: autosave::Autosave,
+    /// Ce que la sauvegarde de session sait du travail en cours.
+    marks: WorkMarks,
+    /// Fenêtres d'aide (raccourcis, À propos).
+    help: crate::help::Help,
 }
 
 /// Rotation et filtre d'une texture redressée.
@@ -121,25 +131,33 @@ fn work<'a>(flat: &'a Option<Flat>, image: &'a Option<Arc<RgbaImage>>) -> Option
     flat.as_ref().and_then(|f| f.image.as_ref()).or(image.as_ref())
 }
 
-const CTRL: Modifiers = Modifiers::COMMAND;
-const CTRL_SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::COMMAND };
-
 impl MeterOscopeApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>) -> Self {
-        let mut app = Self::blank();
+    /// Lancement : sans fichier, la session sauvegardée est reprise ; avec
+    /// un fichier, celui-ci s'ouvre et la session reste dans son emplacement
+    /// (menu « Ouvrir », « Session précédente »).
+    pub fn new(cc: &eframe::CreationContext<'_>, initial: Option<PathBuf>, settings: crate::settings::Settings) -> Self {
+        let mut app = Self::with_settings(settings);
         meteroscope_core::measure::set_decimals(app.settings.decimals);
         app.canvas.set_line_width(app.settings.line_width());
         if let Some(u) = &app.settings.calibration_unit {
             app.calibration.set_unit(u);
         }
+        app.autosave_start(&cc.egui_ctx, crate::session::root(), initial.is_none());
         if let Some(p) = initial {
             app.open_paths(&cc.egui_ctx, vec![p]);
         }
         app
     }
 
-    /// Application sans image, en mode Image.
+    /// Application sans image, en mode Image, avec les réglages par défaut :
+    /// celle des tests, qui ne lit ni n'écrit rien chez l'utilisateur.
+    #[cfg(test)]
     fn blank() -> Self {
+        Self::with_settings(Default::default())
+    }
+
+    /// Application sans image, en mode Image.
+    fn with_settings(settings: crate::settings::Settings) -> Self {
         Self {
             doc: Document::new(),
             image: None,
@@ -149,7 +167,7 @@ impl MeterOscopeApp {
             flat: None,
             flat_changed: false,
             texture: None,
-            filter: crate::prefs::load_filter(),
+            filter: settings.filter(),
             texture_state: (0, NO_KEY),
             straight: None,
             job: None,
@@ -162,17 +180,19 @@ impl MeterOscopeApp {
             canvas: Canvas::default(),
             calibration: CalibrationDialog::default(),
             perspective: PerspectiveDialog::default(),
-            // Les tests ne dépendent pas des préréglages de l'utilisateur.
-            scale_presets: if cfg!(test) { Default::default() } else { crate::prefs::load_scale_presets() },
-            group_tools: crate::prefs::load_group_tools(),
+            scale_presets: settings.scale_presets(),
+            group_tools: settings.group_tools(),
             mode: Mode::Image,
             camera: CameraView::default(),
             detect: DetectView::default(),
-            profiles: Default::default(),
+            profiles: crate::profile_view::ProfileView::with_defaults(settings.profile()),
             toast: None,
             history: ImageHistory::default(),
             kept_scale: Default::default(),
-            settings: crate::settings::Settings::load(),
+            settings,
+            autosave: Default::default(),
+            marks: Default::default(),
+            help: Default::default(),
         }
     }
 
@@ -384,7 +404,7 @@ impl MeterOscopeApp {
     fn set_filter(&mut self, filter: Option<io::RotationFilter>) {
         if filter != self.filter {
             self.filter = filter;
-            crate::prefs::save_filter(filter);
+            self.settings.set_filter(filter);
         }
     }
 
@@ -407,6 +427,7 @@ impl MeterOscopeApp {
             let old = self.take_workspace();
             self.history.replaced(old);
         }
+        self.marks = WorkMarks::default();
         self.image = None;
         self.pixels_changed();
         self.image_path = None;
@@ -451,6 +472,8 @@ impl MeterOscopeApp {
     /// Retire l'espace de travail courant (l'application reste sans image
     /// jusqu'à `put_workspace`).
     fn take_workspace(&mut self) -> Workspace {
+        // Non enregistré, il reste aussi sur le disque (sessions précédentes).
+        self.session_park();
         Workspace {
             image: self.image.take(),
             image_path: self.image_path.take(),
@@ -461,6 +484,7 @@ impl MeterOscopeApp {
             series: self.series_take(),
             brightness: self.brightness,
             contrast: self.contrast,
+            marks: std::mem::take(&mut self.marks),
         }
     }
 
@@ -475,6 +499,8 @@ impl MeterOscopeApp {
         self.series_put(w.series);
         self.brightness = w.brightness;
         self.contrast = w.contrast;
+        self.marks = w.marks;
+        self.session_unpark();
         self.mode_image();
         self.close_dialogs();
         // L'image corrigée de la perspective suit l'image rétablie.
@@ -540,7 +566,8 @@ impl MeterOscopeApp {
     /// L'image fixe a des modifications non enregistrées (en mode caméra, son
     /// document est mis de côté : les mesures du flux ne comptent pas).
     fn is_dirty(&self) -> bool {
-        self.series_dirty()
+        // Un travail repris d'une session sans avoir été enregistré reste modifié.
+        self.series_dirty() || self.marks.unsaved
     }
 
     // ---------- fichiers ----------
@@ -612,9 +639,19 @@ impl MeterOscopeApp {
                 None => return,
             },
         };
+        // Les images tenues par la sauvegarde de session rejoignent d'abord le projet.
+        if !self.adopt_session_images(&path) {
+            return;
+        }
         // Les images sans fichier fidèle (captures, images pivotées) sont
         // écrites en PNG à côté du projet par la série.
+        self.toast = None;
         self.series_save(&path);
+        // Un échec est signalé par un message d'erreur ; sinon tout est
+        // désormais dans des fichiers de l'utilisateur.
+        if !self.toast.as_ref().is_some_and(|t| t.1) {
+            self.marks = WorkMarks::default();
+        }
     }
 
     fn export_csv(&mut self) {
@@ -715,60 +752,66 @@ impl MeterOscopeApp {
         if self.dialog_open() {
             return;
         }
-        let hit = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(m, k)));
-        if hit(CTRL, Key::O) {
-            self.open_dialog(ctx);
-        }
-        if hit(CTRL, Key::N) {
-            self.new_work(ctx);
-        }
-        if hit(CTRL_SHIFT, Key::S) {
-            self.save_project(true);
-        } else if hit(CTRL, Key::S) {
-            self.save_project(false);
-        }
-        if hit(CTRL, Key::E) {
-            self.export_csv();
-        }
-        if hit(CTRL_SHIFT, Key::Z) || hit(CTRL, Key::Y) {
-            self.redo(ctx);
-        } else if hit(CTRL, Key::Z) {
-            self.undo(ctx);
+        use crate::shortcuts::BINDINGS;
+        for b in BINDINGS.iter().filter(|b| !b.plain && !b.elsewhere) {
+            if b.keys.iter().any(|k| ctx.input_mut(|i| i.consume_shortcut(k))) {
+                self.run(ctx, b.action);
+            }
         }
         self.series_shortcuts(ctx);
-        if hit(CTRL, Key::Num0) {
-            self.canvas.fit();
-        }
-        if hit(CTRL, Key::Num1) {
-            self.canvas.zoom_actual();
-        }
 
         // Touches simples : seulement si aucun champ de texte n'a le focus.
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.canvas.is_drawing() {
-                self.canvas.cancel();
-            } else if self.canvas.tool() != Tool::Select {
-                self.canvas.set_tool(Tool::Select);
-            } else if self.doc.selected.is_some() || self.mode == Mode::Image {
-                self.doc.selected = None;
-            } else {
-                self.mode_image();
+        for b in BINDINGS.iter().filter(|b| b.plain && !b.elsewhere) {
+            if b.keys.iter().any(|k| ctx.input(|i| i.key_pressed(k.logical_key))) {
+                self.run(ctx, b.action);
             }
         }
-        if ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace)) && !self.canvas.is_drawing()
-            && self.doc.selected.is_some() {
-                // Toute la sélection multiple de la liste, en un seul pas d'annulation.
-                self.doc.remove_many(&meteroscope_panels::selection(ctx, &self.doc));
-            }
         if ctx.input(|i| i.modifiers.is_none()) {
             for t in meteroscope_panels::TOOLS {
                 if meteroscope_panels::tool_shortcut(t).is_some_and(|k| ctx.input(|i| i.key_pressed(k))) {
                     self.canvas.set_tool(t);
                 }
             }
+        }
+    }
+
+    /// Exécute un raccourci de la table `shortcuts::BINDINGS`.
+    fn run(&mut self, ctx: &egui::Context, action: crate::shortcuts::Action) {
+        use crate::shortcuts::Action;
+        match action {
+            Action::Open => self.open_dialog(ctx),
+            Action::New => self.new_work(ctx),
+            Action::SaveAs => self.save_project(true),
+            Action::Save => self.save_project(false),
+            Action::ExportCsv => self.export_csv(),
+            Action::Redo => self.redo(ctx),
+            Action::Undo => self.undo(ctx),
+            Action::Fit => self.canvas.fit(),
+            Action::ActualSize => self.canvas.zoom_actual(),
+            Action::Help => self.help.shortcuts_open = !self.help.shortcuts_open,
+            Action::Cancel => {
+                if self.help.close() {
+                } else if self.canvas.is_drawing() {
+                    self.canvas.cancel();
+                } else if self.canvas.tool() != Tool::Select {
+                    self.canvas.set_tool(Tool::Select);
+                } else if self.doc.selected.is_some() || self.mode == Mode::Image {
+                    self.doc.selected = None;
+                } else {
+                    self.mode_image();
+                }
+            }
+            Action::Delete => {
+                if !self.canvas.is_drawing() && self.doc.selected.is_some() {
+                    // Toute la sélection multiple de la liste, en un seul pas d'annulation.
+                    self.doc.remove_many(&meteroscope_panels::selection(ctx, &self.doc));
+                }
+            }
+            // Exécutés ailleurs (voir `Binding::elsewhere`).
+            Action::Paste | Action::PreviousImage | Action::NextImage => {}
         }
     }
 
@@ -810,6 +853,7 @@ impl MeterOscopeApp {
                     if let Some(p) = crate::settings::recent_items(ui, &mut self.settings) {
                         self.open_paths(&ctx, vec![p]);
                     }
+                    self.session_menu(ui);
                 })
                 .response
                 .on_hover_text(tr!("toolbar.open_more_tip"));
@@ -948,7 +992,8 @@ impl MeterOscopeApp {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                crate::language::selector(ui);
+                self.help.menu(ui);
+                crate::language::selector(ui, &mut self.settings);
                 crate::settings::decimals_selector(ui, &mut self.settings);
                 let width = crate::settings::line_width_selector(ui, &mut self.settings);
                 self.canvas.set_line_width(width);
@@ -1065,7 +1110,7 @@ impl eframe::App for MeterOscopeApp {
             egui::Panel::left("tools").resizable(false).show(ui, |ui| {
                 let mut tool = self.canvas.tool();
                 if meteroscope_panels::tool_palette(ui, &mut tool, &mut self.group_tools) {
-                    crate::prefs::save_group_tools(&self.group_tools);
+                    self.settings.set_group_tools(&self.group_tools);
                 }
                 if tool != self.canvas.tool() {
                     self.canvas.set_tool(tool);
@@ -1075,7 +1120,7 @@ impl eframe::App for MeterOscopeApp {
                 self.series_stats(ui);
                 let out = meteroscope_panels::measurements_panel_with_presets(ui, &mut self.doc, &mut self.scale_presets);
                 if out.presets_changed {
-                    crate::prefs::save_scale_presets(&self.scale_presets);
+                    self.settings.set_scale_presets(&self.scale_presets);
                 }
                 if out.start_calibration {
                     self.canvas.set_tool(Tool::Calibrate);
@@ -1091,6 +1136,8 @@ impl eframe::App for MeterOscopeApp {
             // Courbe du profil sélectionné, sous l'image.
             if self.profiles.selected(&self.doc).is_some() {
                 let export = egui::Panel::bottom("profile").resizable(true).default_size(210.0).show(ui, |ui| self.profiles.panel(ui, &mut self.doc));
+                // Les derniers réglages choisis servent aux profils suivants, d'un lancement à l'autre.
+                self.settings.set_profile(self.profiles.defaults());
                 if export.inner {
                     self.export_profile();
                 }
@@ -1157,6 +1204,9 @@ impl eframe::App for MeterOscopeApp {
             }
         }
 
+        self.help.show(&ctx);
+        self.autosave_frame(&ctx);
+
         // Titre de fenêtre.
         let name = self.project_path.as_ref().or(self.image_path.as_ref()).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
         let title = match name {
@@ -1164,5 +1214,11 @@ impl eframe::App for MeterOscopeApp {
             None => "MeterOscope".to_owned(),
         };
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+
+    /// Fermeture de la fenêtre : rien n'est demandé, le travail est écrit
+    /// dans la session et sera repris au lancement suivant.
+    fn on_exit(&mut self) {
+        self.autosave_finish();
     }
 }

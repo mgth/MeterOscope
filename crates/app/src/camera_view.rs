@@ -2,6 +2,7 @@
 //! mesure (`Canvas`), pause, réticule, capture.
 
 use crate::reticle::{self, Reticle};
+use crate::settings::Settings;
 use meteroscope_i18n::tr;
 use egui::{Color32, ColorImage, Rect, TextureHandle, TextureOptions, Ui};
 use image::RgbaImage;
@@ -9,7 +10,6 @@ use meteroscope_camera::{CameraStream, DeviceInfo, Frame, VideoMode, list_device
 use meteroscope_canvas::Canvas;
 use meteroscope_core::Document;
 use meteroscope_core::rescale::Reference;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -37,7 +37,6 @@ pub struct CameraView {
     /// Flux gelé : la texture ne suit plus la caméra (partagé avec le fil de
     /// capture pour ne plus demander de rafraîchissement).
     paused: Arc<AtomicBool>,
-    reticle: Option<Reticle>,
     /// L'autre document : celui du flux hors du mode caméra, celui de l'image
     /// fixe pendant le mode caméra (l'application les échange).
     pub other_doc: Document,
@@ -56,25 +55,20 @@ pub struct Resized {
     pub device: String,
 }
 
-/// Fichier où l'on retient la dernière caméra qui a servi à capturer.
-fn memory_file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("meteroscope").join("camera"))
-}
-
 impl CameraView {
-    /// Appelé à l'entrée dans le mode caméra.
-    pub fn start(&mut self, ctx: &egui::Context) {
+    /// Appelé à l'entrée dans le mode caméra. `remembered` : la dernière
+    /// caméra qui a servi à capturer (réglages), préférée aux autres.
+    pub fn start(&mut self, ctx: &egui::Context, remembered: Option<&str>) {
         self.devices = list_devices();
         self.error = None;
         self.failed.clear();
         self.auto = true;
         self.set_paused(false);
-        let remembered = memory_file().and_then(|f| std::fs::read_to_string(f).ok());
         let dev = self
             .current
             .clone()
             .filter(|d| self.devices.contains(d))
-            .or_else(|| self.devices.iter().find(|d| Some(d.name.as_str()) == remembered.as_deref().map(str::trim)).cloned())
+            .or_else(|| self.devices.iter().find(|d| Some(d.name.as_str()) == remembered).cloned())
             .or_else(|| self.devices.first().cloned());
         match dev {
             Some(d) => self.open(ctx, d),
@@ -129,18 +123,14 @@ impl CameraView {
         self.paused.store(p, Ordering::Relaxed);
     }
 
-    pub fn reticle(&mut self) -> Reticle {
-        *self.reticle.get_or_insert_with(reticle::load)
-    }
-
     /// Texture du flux et taille de l'image, pour `Canvas::show`.
     pub fn texture(&self) -> Option<(&TextureHandle, [usize; 2])> {
         let f = self.shown.as_ref()?;
         Some((self.texture.as_ref()?, [f.width as usize, f.height as usize]))
     }
 
-    /// Barre du haut : caméra, résolution, pause, réticule.
-    pub fn controls(&mut self, ui: &mut Ui) {
+    /// Barre du haut : caméra, résolution, pause, réticule (retenu dans les réglages).
+    pub fn controls(&mut self, ui: &mut Ui, settings: &mut Settings) {
         let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.add_space(6.0);
@@ -180,7 +170,7 @@ impl CameraView {
                 ui.weak(format!("{w} × {h}"));
             }
             if ui.button("⟳").on_hover_text(tr!("camera.rescan_tip")).clicked() {
-                self.start(&ctx);
+                self.start(&ctx, settings.camera.as_deref());
             }
             ui.separator();
             let paused = self.is_paused();
@@ -190,17 +180,14 @@ impl CameraView {
                 ctx.request_repaint();
             }
             ui.separator();
-            let mut r = self.reticle();
+            let mut r = settings.reticle();
             ui.label(tr!("reticle.label"));
             egui::ComboBox::from_id_salt("camera_reticle").selected_text(r.label()).show_ui(ui, |ui| {
                 for k in Reticle::ALL {
                     ui.selectable_value(&mut r, k, k.label());
                 }
             });
-            if Some(r) != self.reticle {
-                self.reticle = Some(r);
-                reticle::save(r);
-            }
+            settings.set_reticle(r);
             if let Some(fps) = self.stream.as_ref().and_then(|s| s.measured_fps()).filter(|_| !paused) {
                 ui.weak(format!("{fps:.0} i/s"));
             }
@@ -269,9 +256,8 @@ impl CameraView {
 
     /// Réticule, mention de pause et messages (erreur, démarrage) par-dessus
     /// la vue `rect`.
-    pub fn overlay(&mut self, ui: &Ui, rect: Rect, canvas: &Canvas, cal: &meteroscope_core::Calibration) {
+    pub fn overlay(&mut self, ui: &Ui, rect: Rect, canvas: &Canvas, cal: &meteroscope_core::Calibration, kind: Reticle) {
         let p = ui.painter_at(rect);
-        let kind = self.reticle();
         if let Some((_, size)) = self.texture() {
             reticle::paint(&p, canvas, size, cal, kind);
         }
@@ -289,17 +275,14 @@ impl CameraView {
         }
     }
 
-    /// Copie de l'image affichée (figée par la capture), et mémorisation de
-    /// la caméra utilisée.
+    /// Copie de l'image affichée (figée par la capture).
     pub fn snapshot(&self) -> Option<RgbaImage> {
         let f = self.shown.as_ref()?;
-        let img = RgbaImage::from_raw(f.width, f.height, f.rgba.clone())?;
-        if let (Some(file), Some(d)) = (memory_file(), &self.current) {
-            if let Some(dir) = file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(file, &d.name);
-        }
-        Some(img)
+        RgbaImage::from_raw(f.width, f.height, f.rgba.clone())
+    }
+
+    /// Nom de la caméra ouverte (celle que la capture retient).
+    pub fn device_name(&self) -> Option<&str> {
+        self.current.as_ref().map(|d| d.name.as_str())
     }
 }
