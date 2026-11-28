@@ -360,3 +360,34 @@ fn perf_24_mpx() {
     println!("complet : {:?}, {} objets", t.elapsed(), det.objects.len());
     assert_eq!(det.objects.len(), 2400);
 }
+
+#[test]
+fn zone_vide() {
+    // Zone aplatie mais longue : sans pixel, réduite ou non, trous gardés
+    // ou bouchés, la détection est vide au lieu d'échouer.
+    let img = RgbaImage::from_pixel(64, 2000, image::Rgba([200, 200, 200, 255]));
+    // À une abscisse non entière aussi : l'arrondi des bornes ne crée pas de colonne.
+    for x in [10., 10.25] {
+        let zone = [Pt::new(x, 10.), Pt::new(x, 1810.), Pt::new(x, 1810.), Pt::new(x, 10.)];
+        for fill_holes in [true, false] {
+            for side in [1600, u32::MAX] {
+                let p = prepare(&img, Some(&zone), side, true);
+                assert!(p.is_empty());
+                let d = detect(&p, &DetectParams { fill_holes, ..Default::default() }, true);
+                assert!(d.objects.is_empty() && d.rejected == 0);
+            }
+        }
+    }
+    // Zone fine mais non vide : ses pixels restent pris.
+    let zone = [Pt::new(10.25, 10.), Pt::new(10.75, 10.), Pt::new(10.75, 1810.), Pt::new(10.25, 1810.)];
+    assert!(!prepare(&img, Some(&zone), u32::MAX, false).is_empty());
+    // Rectangle aplati incliné : aligné sur une oblique, toujours vide.
+    let zone = [Pt::new(10., 10.), Pt::new(50.5, 1200.), Pt::new(50.5, 1200.), Pt::new(10., 10.)];
+    assert!(prepare(&img, Some(&zone), u32::MAX, false).is_empty());
+    // Surface croisée en papillon : aire signée nulle, mais deux lobes pleins.
+    let zone = [Pt::new(10., 10.), Pt::new(50., 50.), Pt::new(10., 50.), Pt::new(50., 10.)];
+    assert!(polygon_area(&zone).abs() < 1e-9);
+    let p = prepare(&img, Some(&zone), u32::MAX, false);
+    assert!(!p.is_empty());
+    assert_eq!(p.histogram().iter().sum::<u64>(), 800);
+}
