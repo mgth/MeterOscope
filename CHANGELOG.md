@@ -45,7 +45,9 @@
 
 **Organiser les mesures**
 - Série d'images : plusieurs images dans un même projet, bande de vignettes, échelle commune,
-  CSV et statistiques de toute la série.
+  CSV et statistiques de toute la série (par groupe aussi), rapport PDF de série (chaque image
+  commence sur une nouvelle page, puis vient la synthèse), images annotées PNG ou SVG (photo
+  intégrée) de toute la série.
 - Ouvrir ajoute : Ctrl+O, fichiers récents, glisser-déposer, Ctrl+V et capture caméra ajoutent
   l'image au travail en cours ; un projet le remplace ; « Nouveau travail » (Ctrl+N) repart de zéro.
 - Groupes de mesures, liste et statistiques par groupe ; sélection multiple dans la liste

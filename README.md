@@ -20,20 +20,21 @@ JSON, l'anglais sert de référence).
   d'intensité (largeur entre deux bords au sous-pixel), angle, inclinaison entre deux segments,
   rectangle (droit ou incliné), surface, cercle (centre-bord ou 3 points), arc, ellipse, comptage
   par marqueurs. Statistiques par type et par groupe.
-- **Annotations** : texte et flèche.
+- **Annotations** : texte (sur plusieurs lignes, Maj+Entrée) et flèche.
 - **Aide au tracé** : loupe, aimantation aux points remarquables, contrainte avec Maj.
 - **Détection automatique** d'objets par seuillage : une surface par objet.
 - **Image** : quarts de tour, miroirs, recadrage, luminosité, contraste, niveaux de gris et
   négatif propres à chaque image (appliqués aux exports ; profil et détection lisent l'image non
   réglée), barre d'échelle.
-- **Exports** : CSV, image annotée, SVG, rapport PDF, copie dans le presse-papiers.
+- **Exports** : CSV, image annotée, SVG, rapport PDF, copie dans le presse-papiers ; pour toute
+  une série : CSV avec statistiques par groupe, images annotées PNG ou SVG, rapport PDF.
 
 ## Formats
 
 | | Formats |
 |---|---|
 | Ouverture | Images PNG, JPEG, BMP, TIFF, WebP, GIF ; projet `.meteroscope` (une image ou une série) |
-| Export | CSV (mesures, série, courbe de profil), image annotée PNG (aussi pour toute une série), SVG (image intégrée ou liée), rapport PDF |
+| Export | CSV (mesures, série, courbe de profil), image annotée PNG, SVG (image intégrée ou liée), rapport PDF ; PNG, SVG (image intégrée) et PDF aussi pour toute une série |
 
 ## Raccourcis
 
