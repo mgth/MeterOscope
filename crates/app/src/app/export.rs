@@ -9,7 +9,7 @@ impl MeterOscopeApp {
     /// tel qu'il est sur le disque) au lieu d'être intégrée. Le fond est
     /// l'image de travail (corrigée de la perspective le cas échéant), dans le
     /// repère des mesures ; la photo brute ne peut donc être liée que sans
-    /// correction de perspective.
+    /// correction de perspective ni recadrage.
     pub(super) fn export_svg(&mut self, linked: bool) {
         self.sync_orientation();
         self.sync_flat();
@@ -20,7 +20,7 @@ impl MeterOscopeApp {
             return;
         };
         let Some(img) = self.work_image() else { return };
-        let base = io::adjust(img, self.brightness, self.contrast);
+        let base = io::adjust_image(img, &self.doc.adjust);
         let background = match (&self.image_path, linked && self.can_link_svg()) {
             (Some(src), true) => io::SvgBackground::Linked(io::link_href(src, &path)),
             _ => io::SvgBackground::Embedded,
@@ -40,7 +40,7 @@ impl MeterOscopeApp {
             return;
         };
         let Some(img) = self.work_image() else { return };
-        let base = io::adjust(img, self.brightness, self.contrast);
+        let base = io::adjust_image(img, &self.doc.adjust);
         let info = io::ReportInfo {
             title: tr!("report.title").to_owned(),
             image_name: self
@@ -57,9 +57,9 @@ impl MeterOscopeApp {
     }
 
     /// Le fichier de la photo représente exactement le fond des mesures :
-    /// enregistrée telle quelle et sans correction de perspective.
+    /// enregistrée telle quelle, sans correction de perspective ni recadrage.
     fn can_link_svg(&self) -> bool {
-        self.image_path.is_some() && !self.image_modified() && self.doc.perspective.is_none()
+        self.image_path.is_some() && !self.image_modified() && self.doc.perspective.is_none() && self.doc.crop.is_none()
     }
 
     /// Entrées SVG et PDF du menu d'export.

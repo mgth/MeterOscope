@@ -291,7 +291,7 @@ fn unknown_document_field<'a>(documents: impl Iterator<Item = &'a Value>) -> Opt
 }
 
 /// Champs du document absents du JSON quand ils valent leur défaut.
-const DOCUMENT_FIELDS: &[&str] = &["rotation", "scale_bar", "perspective"];
+const DOCUMENT_FIELDS: &[&str] = &["rotation", "scale_bar", "perspective", "crop", "adjust"];
 
 /// Charge un projet, quelle que soit sa forme. Une image introuvable ne fait
 /// pas échouer la lecture : elle est signalée par [`SeriesImage::missing`].

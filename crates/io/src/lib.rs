@@ -4,6 +4,7 @@
 //! CONTRAT PUBLIC (utilisé par `crates/app`) — ne pas changer les signatures
 //! existantes ; on peut en ajouter.
 
+mod crop;
 mod draw;
 mod fonts;
 pub mod detect;
@@ -40,7 +41,8 @@ pub use rotate::{
 };
 pub use series::{export_series_csv, image_dimensions, series_clipboard_table, series_csv_string, thumbnail};
 pub use table::{format_precise, stats_sections};
-pub use transform::{orient_image, orientation_transforms, sync_orientation, transform_point};
+pub use crop::{crop_image, work_image};
+pub use transform::{adjust_image, orient_image, orientation_transforms, sync_orientation, transform_point};
 
 /// Extensions d'image acceptées à l'ouverture (minuscules, sans point).
 pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "webp", "gif"];

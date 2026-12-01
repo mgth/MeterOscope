@@ -21,8 +21,9 @@
 //!   facteur 1/cos θ (0,4 % à 5°). Les deux moitiés de la bande donnent la
 //!   position de chaque bord en deux endroits, donc θ, et la largeur est
 //!   ramenée à la perpendiculaire.
-//! - L'image mesurée est l'image d'origine : luminosité et contraste ne sont
-//!   qu'un réglage d'affichage et ne touchent pas la mesure.
+//! - L'image mesurée est l'image de travail non réglée (comme la détection) :
+//!   luminosité, contraste, niveaux de gris et négatif ne sont qu'un réglage
+//!   d'affichage et ne touchent pas la mesure.
 
 use crate::table::{csv_field, csv_separator, format_precise};
 use image::RgbaImage;

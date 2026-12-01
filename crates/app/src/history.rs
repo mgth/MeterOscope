@@ -28,8 +28,6 @@ pub struct Workspace {
     pub doc: Document,
     /// Série dont l'image fait partie (autres images, vignettes, état enregistré).
     pub series: crate::app::SeriesState,
-    pub brightness: f32,
-    pub contrast: f32,
     /// Ce que la sauvegarde de session sait de ce travail.
     pub marks: crate::app::WorkMarks,
 }

@@ -88,6 +88,46 @@ fn project_keeps_perspective_correction() {
     assert_eq!(p.document.measurements, plain.measurements);
 }
 
+/// Recadrage et réglage d'affichage : écrits seulement s'ils existent (le
+/// projet passe alors en version 2, que la 1.1.0 refuse au lieu de poser les
+/// mesures de l'image recadrée sur la photo entière), relus tels quels ; un
+/// projet 1.1.0 se relit sans recadrage ni réglage.
+#[test]
+fn project_keeps_crop_and_adjust() {
+    meteroscope_i18n::set_language("fr");
+    let dir = TestDir::new("projet-recadrage");
+    let img = dir.path("photo.png");
+    std::fs::write(&img, b"x").unwrap();
+    let proj = dir.path("essai.meteroscope");
+    let plain = sample_doc();
+    save_project(&Project { image_path: Some(img.clone()), document: plain.clone() }, &proj).unwrap();
+    let old = std::fs::read_to_string(&proj).unwrap();
+    assert!(!old.contains("\"crop\"") && !old.contains("\"adjust\"") && old.contains("\"version\": 1"), "{old}");
+
+    for change in [0, 1] {
+        let mut doc = plain.clone();
+        if change == 0 {
+            assert!(doc.crop_to(Pt::new(2.0, 3.0), Pt::new(50.0, 40.0), 0.0, (100, 80)));
+        } else {
+            assert!(doc.set_adjust(meteroscope_core::ImageAdjust { brightness: -0.25, invert: true, ..Default::default() }, false));
+        }
+        save_project(&Project { image_path: Some(img.clone()), document: doc.clone() }, &proj).unwrap();
+        let text = std::fs::read_to_string(&proj).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["version"], 2, "{text}");
+        let p = load_project(&proj).unwrap();
+        assert_eq!((&p.document.crop, p.document.adjust), (&doc.crop, doc.adjust));
+        assert_eq!(p.document.measurements, doc.measurements);
+        assert_eq!(p.image_path.as_deref(), Some(img.as_path()), "la photo d'origine reste référencée");
+    }
+
+    // Projet 1.1.0 : ni recadrage ni réglage.
+    std::fs::write(&proj, old).unwrap();
+    let p = load_project(&proj).unwrap();
+    assert!(p.document.crop.is_none() && p.document.adjust.is_neutral());
+    assert_eq!(p.document.measurements, plain.measurements);
+}
+
 /// Les fichiers version 2 des deux origines : tableau `images` (séries
 /// d'images, et projets à perspective) ou `document` à la racine.
 #[test]

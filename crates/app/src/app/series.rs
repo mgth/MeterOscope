@@ -138,19 +138,18 @@ struct Plan {
     /// Nom et document de chaque image de la série (synthèse du rapport).
     tables: Vec<(String, Document)>,
     info: io::ReportInfo,
-    brightness: f32,
-    contrast: f32,
     filter: io::RotationFilter,
     /// Fichier du rapport (sortie PDF).
     pdf: Option<PathBuf>,
 }
 
 /// Fait l'export `plan`, une image à la fois : relue, corrigée de sa
-/// perspective, réglée (luminosité, contraste), puis écrite (PNG, SVG) ou
+/// perspective et recadrée, réglée (luminosité, contraste, gris, négatif :
+/// le réglage de chaque image), puis écrite (PNG, SVG) ou
 /// ajoutée au rapport, et libérée avant la suivante. `send` reçoit la
 /// progression ; s'il rend `false` (application fermée), l'export s'arrête.
 fn run_series_export(plan: Plan, mut send: impl FnMut(Progress) -> bool) {
-    let Plan { kind, items, tables, info, brightness, contrast, filter, pdf } = plan;
+    let Plan { kind, items, tables, info, filter, pdf } = plan;
     let mut report = match (kind, &pdf) {
         (SeriesOutput::Pdf, Some(_)) => Some(io::SeriesReport::new(info, tables.len())),
         _ => None,
@@ -161,12 +160,9 @@ fn run_series_export(plan: Plan, mut send: impl FnMut(Progress) -> bool) {
             Source::Pixels(px) => Ok(px),
         }
         .and_then(|img| {
-            // Les mesures sont dans l'image corrigée de la perspective.
-            let img = match &item.doc.perspective {
-                Some(p) => io::warp_perspective(&img, p, filter).unwrap_or(img),
-                None => img,
-            };
-            let base = if brightness != 0.0 || contrast != 0.0 { io::adjust(&img, brightness, contrast) } else { img };
+            // Les mesures sont dans l'image corrigée de la perspective et recadrée.
+            let img = io::work_image(&img, &item.doc, filter).unwrap_or(img);
+            let base = if item.doc.adjust.is_neutral() { img } else { io::adjust_image(&img, &item.doc.adjust) };
             // Comme l'export d'une image : redressement compris.
             match (kind, &mut report) {
                 (SeriesOutput::Pdf, Some(report)) => report.add_image(&item.name, &base, &item.doc, filter),
@@ -776,7 +772,8 @@ impl MeterOscopeApp {
     /// SVG, une par image, dans un dossier) ou rapport PDF (un seul fichier).
     /// Les images sont relues de leur fichier une par une, dans un fil à part
     /// (la progression s'affiche en bas) ; perspective, orientation,
-    /// redressement, luminosité et contraste sont appliqués comme à l'écran.
+    /// recadrage, redressement et réglage d'affichage de chaque image sont
+    /// appliqués comme à l'écran.
     fn series_export(&mut self, ctx: &egui::Context, kind: SeriesOutput) {
         if self.series.export.is_some() {
             return;
@@ -846,7 +843,7 @@ impl MeterOscopeApp {
         // Synthèse du rapport : toute la série, images introuvables comprises.
         let tables: Vec<(String, Document)> = self.series_tables().into_iter().map(|(n, d)| (n, d.clone())).collect();
         let info = io::ReportInfo { title: tr!("report.series_title").to_owned(), image_name: String::new(), date: io::today() };
-        let plan = Plan { kind, items, tables, info, brightness: self.brightness, contrast: self.contrast, filter: self.filter.unwrap_or_default(), pdf: pdf.clone() };
+        let plan = Plan { kind, items, tables, info, filter: self.filter.unwrap_or_default(), pdf: pdf.clone() };
         let (tx, rx) = channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("export-serie".to_owned()).spawn(move || {
@@ -1344,7 +1341,7 @@ mod tests {
     /// redressée, une introuvable ; groupes sur deux images.
     #[test]
     fn export_de_serie_image_par_image() {
-        use meteroscope_core::{Perspective, Pt, Shape};
+        use meteroscope_core::{ImageAdjust, Perspective, Pt, Shape};
         meteroscope_i18n::set_language("fr");
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-series-export");
         let _ = std::fs::remove_dir_all(&dir);
@@ -1359,18 +1356,25 @@ mod tests {
         let mut da = Document::new();
         let ia = length(&mut da, 100.);
         da.set_group(&[ia], "Lot");
+        // Réglages propres à chaque image.
+        da.set_adjust(ImageAdjust { brightness: 0.1, contrast: 0.2, ..Default::default() }, false);
         let mut db = Document::new();
         let p = Perspective::from_quad([Pt::new(50., 40.), Pt::new(450., 60.), Pt::new(430., 360.), Pt::new(70., 340.)], (500, 400), Some(1.5)).unwrap();
         let flat = p.size;
         db.perspective = Some(p);
         length(&mut db, 80.);
+        db.set_adjust(ImageAdjust { invert: true, grayscale: true, ..Default::default() }, false);
         let mut dc = Document::new();
         let ic = length(&mut dc, 60.);
         dc.set_group(&[ic], "Lot");
         dc.rotation = 10.0;
+        // Recadrée sur la vue redressée : l'image recadrée est droite.
+        assert!(dc.crop_to(Pt::new(40., 30.), Pt::new(200., 150.), -10.0, (260, 200)));
+        let cropped = dc.crop.as_ref().unwrap().size;
+        assert_eq!(dc.rotation, 0.0);
         let docs = [("a.png", a, da, vec![]), ("b.png", b, db, vec![]), ("c.png", c, dc, vec![io::Transform::RotateRight]), ("absent.png", dir.join("absent.png"), Document::new(), vec![])];
-        // c.png pivoté d'un quart de tour (260 × 200), puis redressé de 10°.
-        let expected = [(320, 240), flat, io::rotated_dimensions(260, 200, 10.0)];
+        // c.png pivoté d'un quart de tour (260 × 200), redressé de 10°, recadré.
+        let expected = [(320, 240), flat, cropped];
         let tables: Vec<(String, Document)> = docs.iter().map(|(n, _, d, _)| (n.to_string(), d.clone())).collect();
         for kind in [SeriesOutput::Svg, SeriesOutput::Png, SeriesOutput::Pdf] {
             let ext = if kind == SeriesOutput::Svg { "svg" } else { "png" };
@@ -1380,7 +1384,7 @@ mod tests {
                 .collect();
             let pdf = (kind == SeriesOutput::Pdf).then(|| dir.join("serie-rapport.pdf"));
             let info = io::ReportInfo { title: "Rapport de série".into(), image_name: String::new(), date: "2026-11-28".into() };
-            let plan = Plan { kind, items, tables: tables.clone(), info, brightness: 0.1, contrast: 0.2, filter: io::RotationFilter::Bicubic, pdf: pdf.clone() };
+            let plan = Plan { kind, items, tables: tables.clone(), info, filter: io::RotationFilter::Bicubic, pdf: pdf.clone() };
             let mut got = vec![];
             run_series_export(plan, |p| {
                 got.push(p);
@@ -1406,9 +1410,18 @@ mod tests {
                 }
             }
             if kind == SeriesOutput::Png {
-                // Luminosité et contraste appliqués, comme à l'export d'une image.
-                let reference = io::render_view(&io::adjust(&io::load_image(&docs[0].1).unwrap(), 0.1, 0.2), &docs[0].2, io::RotationFilter::Bicubic);
+                // Le réglage de chaque image appliqué, comme à l'export d'une image.
+                let reference = io::render_view(&io::adjust_image(&io::load_image(&docs[0].1).unwrap(), &docs[0].2.adjust), &docs[0].2, io::RotationFilter::Bicubic);
                 assert!(io::load_image(&dir.join("a-mesures.png")).unwrap() == reference, "réglages non appliqués");
+                let b_out = io::load_image(&dir.join("b-mesures.png")).unwrap();
+                // Tout est gris, sauf le tracé de la mesure.
+                let gray = b_out.pixels().filter(|p| p[0] == p[1] && p[1] == p[2]).count();
+                assert!(gray as f64 > 0.97 * (b_out.width() * b_out.height()) as f64, "b : niveaux de gris");
+                // c : pivotée, recadrée (sans réglage).
+                let photo = io::orient_image(&io::load_image(&docs[2].1).unwrap(), meteroscope_core::Orientation::ROTATE_RIGHT);
+                let work = io::work_image(&photo, &docs[2].2, io::RotationFilter::Bicubic).unwrap();
+                let reference = io::render_view(&work, &docs[2].2, io::RotationFilter::Bicubic);
+                assert!(io::load_image(&dir.join("c-mesures.png")).unwrap() == reference, "recadrage non appliqué");
             }
             if let Some(pdf) = pdf {
                 let bytes = std::fs::read(pdf).unwrap();
@@ -1424,8 +1437,6 @@ mod tests {
             items: (0..3).map(|k| Item { source: Source::Pixels(RgbaImage::new(4, 4)), doc: Document::new(), name: k.to_string(), out: dir.join(format!("x{k}.png")) }).collect(),
             tables: vec![],
             info: io::ReportInfo { title: String::new(), image_name: String::new(), date: String::new() },
-            brightness: 0.0,
-            contrast: 0.0,
             filter: io::RotationFilter::Bicubic,
             pdf: None,
         };

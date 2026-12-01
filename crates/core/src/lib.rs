@@ -3,7 +3,9 @@
 //! Ce crate est pur (pas d'egui, pas d'E/S). Toutes les coordonnées sont en
 //! pixels image (origine en haut à gauche, y vers le bas), en `f64`.
 
+pub mod adjust;
 pub mod calibration;
+pub mod crop;
 pub mod document;
 pub mod geometry;
 pub mod groups;
@@ -18,7 +20,9 @@ pub mod scale_bar;
 pub mod series;
 pub mod stats;
 
+pub use adjust::ImageAdjust;
 pub use calibration::{Calibration, Scale};
+pub use crop::Crop;
 pub use document::Document;
 pub use geometry::Pt;
 pub use label::{label_text, marker_labels};

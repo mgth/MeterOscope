@@ -73,6 +73,8 @@ const CALIB_COLOR: Color32 = Color32::from_rgb(255, 64, 170);
 const STRAIGHTEN_COLOR: Color32 = Color32::from_rgb(64, 224, 255);
 /// Couleur du quadrilatère de correction de perspective.
 const PERSPECTIVE_COLOR: Color32 = Color32::from_rgb(255, 196, 48);
+/// Couleur du cadre de recadrage.
+const CROP_COLOR: Color32 = Color32::from_rgb(240, 240, 240);
 
 /// Ce que la vue signale à l'application après une frame.
 #[derive(Clone, Debug, Default)]
@@ -90,6 +92,10 @@ pub struct CanvasOutput {
     /// rectangulaire avec l'outil Perspective (dans l'ordre des clics) :
     /// l'application doit corriger la perspective.
     pub perspective_quad: Option<[Pt; 4]>,
+    /// L'utilisateur vient de tracer un cadre avec l'outil Recadrer : coins
+    /// opposés et orientation des bords (degrés, comme `Shape::Rect`) ;
+    /// l'application doit recadrer l'image.
+    pub crop_rect: Option<(Pt, Pt, f64)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -222,6 +228,8 @@ fn draft_kind(tool: Tool) -> Option<ShapeKind> {
         Tool::Calibrate | Tool::Straighten => Some(ShapeKind::Length),
         // Quadrilatère : un polygone de quatre points.
         Tool::Perspective => Some(ShapeKind::Area),
+        // Le cadre se trace comme un rectangle (aligné sur la vue).
+        Tool::Crop => Some(ShapeKind::Rect),
         Tool::Draw(k) => Some(k),
     }
 }
@@ -398,6 +406,10 @@ impl Canvas {
                 (2, _) => tr!("hint.perspective.third"),
                 _ => tr!("hint.perspective.fourth"),
             },
+            Tool::Crop => match n {
+                0 => tr!("hint.crop.first"),
+                _ => tr!("hint.crop.second"),
+            },
             Tool::Draw(kind) => match (kind, n) {
                 (ShapeKind::Length, 0) => tr!("hint.length.first"),
                 (ShapeKind::Length, _) => tr!("hint.length.second"),
@@ -455,7 +467,7 @@ impl Canvas {
             }
             Tool::Calibrate => n > 0 || self.calib_seg.is_none(),
             Tool::Draw(k) => k != ShapeKind::Marker,
-            Tool::Straighten => true,
+            Tool::Straighten | Tool::Crop => true,
             // Les coins s'aimantent ; plus rien à poser tant que le dialogue est ouvert.
             Tool::Perspective => self.persp_quad.is_none(),
         };
@@ -924,6 +936,10 @@ impl Canvas {
                 self.persp_quad = Some([a, b, c, d]);
                 self.out.perspective_quad = self.persp_quad;
             }
+        } else if self.tool == Tool::Crop {
+            if let Some(Shape::Rect { a, b, angle }) = self.shape_from_draft(ShapeKind::Rect, &pts) {
+                self.out.crop_rect = Some((a, b, angle));
+            }
         } else if self.tool == Tool::Calibrate {
             if let [a, b] = pts[..] {
                 self.calib_seg = Some((a, b));
@@ -1009,6 +1025,7 @@ impl Canvas {
             Tool::Calibrate => CALIB_COLOR,
             Tool::Straighten => STRAIGHTEN_COLOR,
             Tool::Perspective => PERSPECTIVE_COLOR,
+            Tool::Crop => CROP_COLOR,
             _ => kind_color(kind),
         };
         if self.tool == Tool::Perspective {

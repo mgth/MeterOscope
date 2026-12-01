@@ -1,8 +1,9 @@
-//! Rotations / miroirs (image + mesures) et réglage luminosité/contraste.
+//! Rotations / miroirs (image + mesures) et réglage d'affichage (luminosité,
+//! contraste, niveaux de gris, inversion).
 
 use crate::Transform;
 use image::{RgbaImage, imageops};
-use meteroscope_core::{Document, Orientation, Pt, Shape};
+use meteroscope_core::{Crop, Document, ImageAdjust, Orientation, Pt, Shape};
 
 /// Image du point `p` (coordonnées continues : le pixel (i, j) couvre
 /// [i, i+1] × [j, j+1]) pour une image de taille `w`×`h` *avant* transformation.
@@ -92,6 +93,13 @@ pub fn apply_transform(image: &RgbaImage, doc: &mut Document, t: Transform) -> R
         }
         (w, h) = (cw, ch);
     }
+    // Recadrage : le cadre suit l'image d'avant recadrage, les mesures sont
+    // dans l'image recadrée, qui subit la même transformation.
+    if let Some(c) = &mut doc.crop {
+        let (cw, ch) = (c.size.0 as f64, c.size.1 as f64);
+        *c = transform_crop(c, w, h, t);
+        (w, h) = (cw, ch);
+    }
     for m in &mut doc.measurements {
         m.shape.map_points(|p| transform_point(p, w, h, t));
         // Le miroir inverse aussi l'orientation d'un rectangle.
@@ -104,6 +112,29 @@ pub fn apply_transform(image: &RgbaImage, doc: &mut Document, t: Transform) -> R
     }
     doc.orientation = doc.orientation.then(step(t));
     out
+}
+
+/// Cadre `c` (pris dans une image `w`×`h`) après la transformation `t` de
+/// cette image et de l'image recadrée : le coin qui devient le haut-gauche de
+/// l'image recadrée transformée, et la direction de son bord haut.
+fn transform_crop(c: &Crop, w: f64, h: f64, t: Transform) -> Crop {
+    let (cw, ch) = (c.size.0 as f64, c.size.1 as f64);
+    let size = match t {
+        Transform::RotateLeft | Transform::RotateRight => (c.size.1, c.size.0),
+        _ => c.size,
+    };
+    let corners = [Pt::new(0.0, 0.0), Pt::new(cw, 0.0), Pt::new(cw, ch), Pt::new(0.0, ch)];
+    // Coin de l'image recadrée qui arrive en `target` après la transformation.
+    let corner = |target: Pt| {
+        let k = corners.iter().min_by(|a, b| transform_point(**a, cw, ch, t).dist(target).total_cmp(&transform_point(**b, cw, ch, t).dist(target)));
+        transform_point(c.unmap(*k.unwrap()), w, h, t)
+    };
+    let (o, x) = (corner(Pt::new(0.0, 0.0)), corner(Pt::new(size.0 as f64, 0.0)));
+    let angle = meteroscope_core::geometry::direction_deg(o, x);
+    let r = angle.round();
+    let angle = if (angle - r).abs() < 1e-9 { r } else { angle };
+    let snap = |v: f64| if (v - v.round()).abs() < 1e-6 { v.round() } else { v };
+    Crop { origin: Pt::new(snap(o.x), snap(o.y)), angle: if angle == -180.0 { 180.0 } else { angle }, size }
 }
 
 /// Table de correspondance luminosité/contraste.
@@ -122,16 +153,35 @@ fn lut(brightness: f32, contrast: f32) -> [u8; 256] {
 }
 
 pub fn adjust(image: &RgbaImage, brightness: f32, contrast: f32) -> RgbaImage {
+    adjust_image(image, &ImageAdjust { brightness, contrast, ..Default::default() })
+}
+
+/// Image réglée par `a` : niveaux de gris (luminance), puis luminosité et
+/// contraste, puis négatif ; l'alpha est conservé.
+pub fn adjust_image(image: &RgbaImage, a: &ImageAdjust) -> RgbaImage {
     let mut out = image.clone();
-    if brightness == 0.0 && contrast == 0.0 {
+    if a.is_neutral() {
         return out;
     }
-    let t = lut(brightness, contrast);
+    let mut t = lut(a.brightness, a.contrast);
+    if a.invert {
+        for v in &mut t {
+            *v = 255 - *v;
+        }
+    }
+    let gray = a.grayscale;
     let apply = |chunk: &mut [u8]| {
         for px in chunk.as_chunks_mut::<4>().0 {
-            px[0] = t[px[0] as usize];
-            px[1] = t[px[1] as usize];
-            px[2] = t[px[2] as usize];
+            if gray {
+                // Luminance Rec. 709 (coefficients sur 256).
+                let y = (54 * px[0] as u32 + 183 * px[1] as u32 + 19 * px[2] as u32 + 128) >> 8;
+                let v = t[y.min(255) as usize];
+                (px[0], px[1], px[2]) = (v, v, v);
+            } else {
+                px[0] = t[px[0] as usize];
+                px[1] = t[px[1] as usize];
+                px[2] = t[px[2] as usize];
+            }
         }
     };
     let buf: &mut [u8] = &mut out;
@@ -343,5 +393,52 @@ mod tests {
         let big = test_image(800, 600);
         let small_path: Vec<u8> = big.as_raw().iter().enumerate().map(|(i, &v)| if i % 4 == 3 { v } else { lut(0.2, 0.4)[v as usize] }).collect();
         assert_eq!(adjust(&big, 0.2, 0.4).into_raw(), small_path);
+    }
+
+    /// Niveaux de gris et négatif : gris = luminance, négatif après le
+    /// contraste, alpha conservé.
+    #[test]
+    fn gris_et_negatif() {
+        let img = RgbaImage::from_fn(4, 1, |x, _| [Rgba([255, 0, 0, 77]), Rgba([0, 255, 0, 255]), Rgba([10, 20, 30, 255]), Rgba([255, 255, 255, 0])][x as usize]);
+        let gray = adjust_image(&img, &ImageAdjust { grayscale: true, ..Default::default() });
+        let g: Vec<[u8; 4]> = gray.pixels().map(|p| p.0).collect();
+        assert_eq!(g[0], [54, 54, 54, 77]);
+        assert_eq!(g[1], [182, 182, 182, 255]);
+        assert_eq!(g[3], [255, 255, 255, 0]);
+        let inv = adjust_image(&img, &ImageAdjust { invert: true, ..Default::default() });
+        assert_eq!(inv.get_pixel(2, 0).0, [245, 235, 225, 255]);
+        let both = adjust_image(&img, &ImageAdjust { invert: true, grayscale: true, brightness: 0.0, contrast: 0.0 });
+        assert_eq!(both.get_pixel(0, 0).0, [201, 201, 201, 77]);
+        assert_eq!(adjust_image(&img, &ImageAdjust::default()), img);
+    }
+
+    /// Quart de tour ou miroir d'une image recadrée (cadre droit ou incliné) :
+    /// le cadre suit, et chaque point garde sa place dans l'image recadrée.
+    #[test]
+    fn le_recadrage_suit_les_transformations() {
+        meteroscope_i18n::set_language("fr");
+        let img = test_image(60, 40);
+        for angle in [0.0, 17.0] {
+            for t in [Transform::RotateLeft, Transform::RotateRight, Transform::FlipHorizontal, Transform::FlipVertical] {
+                let mut doc = Document::new();
+                assert!(doc.crop_to(Pt::new(8.0, 5.0), Pt::new(50.0, 33.0), angle, (60, 40)));
+                let before = doc.crop.clone().unwrap();
+                let p = Pt::new(23.0, 17.0);
+                let id = doc.add(Shape::Marker { p: before.map(p) });
+                let out = apply_transform(&img, &mut doc, t);
+                let after = doc.crop.clone().unwrap();
+                let Shape::Marker { p: m } = doc.get(id).unwrap().shape else { panic!() };
+                let moved = transform_point(p, 60.0, 40.0, t);
+                assert!(after.map(moved).dist(m) < 1e-9, "{angle} {t:?}");
+                if angle == 0.0 {
+                    assert!(after.is_exact(), "{t:?} : un cadre droit le reste");
+                    let pixels = |i: &RgbaImage, c: &Crop| crate::crop::crop_image(i, c, crate::RotationFilter::Bicubic).unwrap();
+                    let (a, b) = (pixels(&img, &before), pixels(&out, &after));
+                    let q0 = before.map(Pt::new(23.5, 17.5));
+                    let q1 = transform_point(q0, before.size.0 as f64, before.size.1 as f64, t);
+                    assert_eq!(a.get_pixel(q0.x as u32, q0.y as u32), b.get_pixel(q1.x as u32, q1.y as u32), "{t:?}");
+                }
+            }
+        }
     }
 }

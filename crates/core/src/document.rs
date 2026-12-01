@@ -1,4 +1,6 @@
+use crate::adjust::ImageAdjust;
 use crate::calibration::{Calibration, Scale};
+use crate::crop::Crop;
 use crate::geometry::Pt;
 use crate::measure::{Measurement, Quantity, Shape, ShapeKind, PALETTE};
 use crate::orientation::Orientation;
@@ -9,6 +11,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const UNDO_LIMIT: usize = 200;
+
+/// Rotation d'affichage normalisée, sans −0,000 000 1° après un calcul.
+fn round_rotation(deg: f64) -> f64 {
+    let d = crate::geometry::normalize_deg(deg);
+    if d.abs() < 1e-9 { 0.0 } else { d }
+}
 
 /// Identité d'un document en mémoire, voir [`Document::uid`]. Chaque
 /// document créé, lu ou copié en reçoit une nouvelle ; elle le suit quand on
@@ -46,6 +54,8 @@ struct Snapshot {
     orientation: Orientation,
     scale_bar: ScaleBarSettings,
     perspective: Option<Perspective>,
+    crop: Option<Crop>,
+    adjust: ImageAdjust,
 }
 
 /// L'ensemble des mesures posées sur une image, avec étalonnage,
@@ -80,6 +90,16 @@ pub struct Document {
     /// de cette image corrigée.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub perspective: Option<Perspective>,
+    /// Recadrage de l'image de travail (après l'orientation et la correction
+    /// de perspective). La photo n'est pas modifiée : l'image recadrée est
+    /// reconstruite à la demande, et les coordonnées des mesures sont en
+    /// pixels de cette image recadrée.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<Crop>,
+    /// Réglage d'affichage (luminosité, contraste, niveaux de gris,
+    /// inversion), propre à chaque image ; appliqué à l'écran et aux exports.
+    #[serde(default, skip_serializing_if = "ImageAdjust::is_neutral")]
+    pub adjust: ImageAdjust,
     /// Identifiant de la mesure sélectionnée.
     #[serde(skip)]
     pub selected: Option<u64>,
@@ -92,6 +112,11 @@ pub struct Document {
     /// Incrémenté à chaque modification enregistrée (pour « modifié non sauvegardé »).
     #[serde(skip)]
     revision: u64,
+    /// Nombre d'étapes d'annulation posées ([`Document::checkpoint`]) :
+    /// contrairement à la révision, une modification qui prolonge l'étape
+    /// en cours ([`Document::touch`]) ne le fait pas avancer.
+    #[serde(skip)]
+    steps: u64,
     #[serde(skip)]
     uid: DocUid,
 }
@@ -109,6 +134,8 @@ impl Document {
             orientation: self.orientation,
             scale_bar: self.scale_bar,
             perspective: self.perspective.clone(),
+            crop: self.crop.clone(),
+            adjust: self.adjust,
         }
     }
 
@@ -120,6 +147,7 @@ impl Document {
         }
         self.redo.clear();
         self.revision += 1;
+        self.steps += 1;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -130,6 +158,13 @@ impl Document {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Nombre d'étapes d'annulation posées depuis la création du document
+    /// (ni annuler, ni rétablir, ni [`Document::touch`] ne le changent) :
+    /// ce que la série date, une marque par étape.
+    pub fn steps(&self) -> u64 {
+        self.steps
     }
 
     /// Signale une modification directe qui prolonge le dernier pas
@@ -155,6 +190,8 @@ impl Document {
         self.orientation = s.orientation;
         self.scale_bar = s.scale_bar;
         self.perspective = s.perspective;
+        self.crop = s.crop;
+        self.adjust = s.adjust;
         if self.selected.is_some_and(|id| self.get(id).is_none()) {
             self.selected = None;
         }
@@ -179,7 +216,7 @@ impl Document {
     /// ouvert : une capture reprend les mesures du flux caméra, pas les
     /// étapes qui y ont mené (Ctrl+Z doit défaire la capture, pas le flux).
     pub fn detached(&self) -> Self {
-        Self { undo: vec![], redo: vec![], revision: 0, ..self.clone() }
+        Self { undo: vec![], redo: vec![], revision: 0, steps: 0, ..self.clone() }
     }
 
     /// L'image du document vient de changer de résolution d'un facteur `s`
@@ -191,6 +228,7 @@ impl Document {
     pub fn rescale_history(&mut self, s: f64, absorb: bool) {
         if absorb {
             self.undo.pop();
+            self.steps = self.steps.saturating_sub(1);
         }
         if !(s.is_finite() && s > 0.0) {
             return;
@@ -268,9 +306,14 @@ impl Document {
         };
         let map = new.after(&back);
         self.checkpoint();
+        // Le recadrage était pris dans l'ancienne image corrigée : il est
+        // retiré, les mesures repassent d'abord dans l'image d'avant recadrage.
+        let crop = self.crop.take();
+        let uncrop = |p: Pt| crop.as_ref().map_or(p, |c| c.unmap(p));
         for m in &mut self.measurements {
             m.shape.reproject(|p| {
                 // Un point passé derrière la ligne de fuite n'a pas d'image : il reste en place.
+                let p = uncrop(p);
                 let q = map.apply(p);
                 if q.x.is_finite() && q.y.is_finite() { q } else { p }
             });
@@ -290,6 +333,11 @@ impl Document {
     /// Renvoie `false` (sans rien changer) si le quadrilatère est inutilisable.
     pub fn correct_perspective(&mut self, quad: [Pt; 4], img: (u32, u32), real: Option<(f64, f64, &str)>) -> bool {
         let Some(quad) = order_quad(quad, self.rotation) else { return false };
+        // Coins dans l'image d'avant recadrage.
+        let quad = match &self.crop {
+            Some(c) => quad.map(|p| c.unmap(p)),
+            None => quad,
+        };
         // Coins dans la photo d'origine.
         let quad = match &self.perspective {
             Some(old) => match old.homography().and_then(|h| h.inverse()) {
@@ -303,6 +351,71 @@ impl Document {
         let Some(p) = Perspective::from_quad(quad, img, real.map(|(w, h, _)| w / h)) else { return false };
         let scale = real.map(|(w, _, unit)| Scale { units_per_px: w / p.rect_size().0, unit: unit.trim().to_owned() });
         self.set_perspective(Some(p), scale)
+    }
+
+    /// Change le réglage d'affichage. `continuing` : le réglage prolonge le
+    /// geste en cours (glisser d'un curseur), qui ne fait qu'un pas
+    /// d'annulation ; sinon un nouveau pas est posé. Renvoie `false` si rien
+    /// ne change.
+    pub fn set_adjust(&mut self, adjust: ImageAdjust, continuing: bool) -> bool {
+        let adjust = adjust.clamped();
+        if adjust == self.adjust {
+            return false;
+        }
+        if continuing && self.can_undo() {
+            self.touch();
+        } else {
+            self.checkpoint();
+        }
+        self.adjust = adjust;
+        true
+    }
+
+    /// Recadre l'image de travail (de taille `img`) au rectangle de coins
+    /// opposés `a`, `b`, de bords orientés à `angle` degrés (voir
+    /// [`Crop::from_rect`]), en un seul pas d'annulation. Les mesures suivent,
+    /// y compris celles qui sortent du cadre (coordonnées hors de l'image) ;
+    /// l'échelle ne change pas ; le redressement absorbe l'inclinaison du
+    /// cadre (un cadre tracé sur la vue redressée donne une image droite).
+    /// Renvoie `false` (sans rien changer) si le cadre est inutilisable ou
+    /// couvre toute l'image.
+    pub fn crop_to(&mut self, a: Pt, b: Pt, angle: f64, img: (u32, u32)) -> bool {
+        self.crop_within(a, b, angle, img, None)
+    }
+
+    /// Comme [`Document::crop_to`], en refusant aussi un cadre qui, composé
+    /// avec le recadrage existant, ne conviendrait pas à l'image d'avant
+    /// recadrage de taille `base` ([`Crop::fits`]) : des recadrages inclinés
+    /// successifs ne peuvent pas faire grossir l'image sans fin.
+    pub fn crop_within(&mut self, a: Pt, b: Pt, angle: f64, img: (u32, u32), base: Option<(u32, u32)>) -> bool {
+        let Some(c) = Crop::from_rect(a, b, angle, img) else { return false };
+        let total = match &self.crop {
+            Some(old) => old.then(&c),
+            None => c.clone(),
+        };
+        if base.is_some_and(|base| !total.fits(base)) {
+            return false;
+        }
+        self.checkpoint();
+        for m in &mut self.measurements {
+            m.shape.map_similar(|p| c.map(p), -c.angle, 1.0);
+        }
+        self.rotation = round_rotation(self.rotation + c.angle);
+        self.crop = Some(total);
+        true
+    }
+
+    /// Retire le recadrage (annulable) : l'image de travail redevient entière,
+    /// les mesures et le redressement suivent. Renvoie `false` sans recadrage.
+    pub fn remove_crop(&mut self) -> bool {
+        let Some(c) = self.crop.clone() else { return false };
+        self.checkpoint();
+        for m in &mut self.measurements {
+            m.shape.map_similar(|p| c.unmap(p), c.angle, 1.0);
+        }
+        self.rotation = round_rotation(self.rotation - c.angle);
+        self.crop = None;
+        true
     }
 
     /// Nouvel identifiant et nom suivant le compteur du type `kind` (« Longueur 3 »).
@@ -674,5 +787,146 @@ mod tests {
         )
         .unwrap();
         assert_eq!(partial.scale_bar, ScaleBarSettings { visible: true, corner: Corner::TopRight });
+    }
+
+    fn length_of(d: &Document, id: u64) -> f64 {
+        d.get(id).unwrap().shape.values(&d.calibration)[0].value
+    }
+
+    /// Recadrer : un seul pas d'annulation, les mesures suivent (y compris
+    /// hors du cadre), l'échelle et les valeurs ne changent pas.
+    #[test]
+    fn recadrage_annulable_mesures_et_echelle_suivent() {
+        meteroscope_i18n::set_language("fr");
+        let mut d = Document::new();
+        d.calibration.scale = Some(Scale { units_per_px: 0.5, unit: "mm".into() });
+        let inside = d.add(Shape::Length { a: Pt::new(20., 30.), b: Pt::new(50., 70.) });
+        let outside = d.add(Shape::Marker { p: Pt::new(5., 5.) });
+        let rect = d.add(Shape::Rect { a: Pt::new(12., 22.), b: Pt::new(40., 60.), angle: 0.0 });
+        let before = (length_of(&d, inside), d.revision());
+        assert!(d.crop_to(Pt::new(10., 20.), Pt::new(90., 80.), 0.0, (100, 100)));
+        assert_eq!(d.crop, Some(Crop { origin: Pt::new(10., 20.), angle: 0.0, size: (80, 60) }));
+        assert!((length_of(&d, inside) - before.0).abs() < 1e-12, "même longueur en mm");
+        assert_eq!(d.calibration.scale.as_ref().unwrap().units_per_px, 0.5);
+        // La mesure hors du cadre est gardée, en coordonnées négatives.
+        assert_eq!(d.get(outside).unwrap().shape, Shape::Marker { p: Pt::new(-5., -15.) });
+        assert_eq!(d.get(rect).unwrap().shape, Shape::Rect { a: Pt::new(2., 2.), b: Pt::new(30., 40.), angle: 0.0 });
+        assert!(d.revision() > before.1);
+        // Un second recadrage se compose avec le premier.
+        assert!(d.crop_to(Pt::new(5., 5.), Pt::new(25., 15.), 0.0, (80, 60)));
+        assert_eq!(d.crop, Some(Crop { origin: Pt::new(15., 25.), angle: 0.0, size: (20, 10) }));
+        assert_eq!(d.get(outside).unwrap().shape, Shape::Marker { p: Pt::new(-10., -20.) });
+        assert!(d.undo());
+        assert_eq!(d.crop.as_ref().unwrap().size, (80, 60));
+        assert!(d.undo());
+        assert_eq!(d.crop, None);
+        assert_eq!(d.get(outside).unwrap().shape, Shape::Marker { p: Pt::new(5., 5.) });
+        // Cadre vide ou couvrant toute l'image : refusé, sans pas d'annulation.
+        let rev = d.revision();
+        assert!(!d.crop_to(Pt::new(5., 5.), Pt::new(5.3, 50.), 0.0, (100, 100)));
+        assert!(!d.crop_to(Pt::new(-1., -1.), Pt::new(101., 101.), 0.0, (100, 100)));
+        assert_eq!(d.revision(), rev);
+        // Retirer le recadrage remet tout en place.
+        assert!(d.redo());
+        assert!(d.remove_crop() && !d.remove_crop());
+        assert_eq!(d.get(outside).unwrap().shape, Shape::Marker { p: Pt::new(5., 5.) });
+        assert_eq!(d.get(inside).unwrap().shape, Shape::Length { a: Pt::new(20., 30.), b: Pt::new(50., 70.) });
+    }
+
+    /// Cadre tracé sur une vue redressée : l'image recadrée est droite, le
+    /// redressement passe dans le recadrage, et revient en le retirant.
+    #[test]
+    fn recadrage_d_une_vue_redressee() {
+        meteroscope_i18n::set_language("fr");
+        let mut d = Document::new();
+        d.set_rotation(12.0);
+        let id = d.add(Shape::Length { a: Pt::new(40., 40.), b: Pt::new(70., 40.) });
+        let rect = d.add(Shape::Rect { a: Pt::new(45., 45.), b: Pt::new(60., 70.), angle: -12.0 });
+        let len = length_of(&d, id);
+        // Rectangle tracé à l'écran : orienté à −rotation dans l'image.
+        assert!(d.crop_to(Pt::new(30., 30.), Pt::new(80., 90.), -12.0, (100, 100)));
+        assert_eq!(d.rotation, 0.0);
+        assert_eq!(d.crop.as_ref().unwrap().angle, -12.0);
+        assert!((length_of(&d, id) - len).abs() < 1e-9);
+        // Un rectangle aligné sur la vue redressée l'est sur l'image recadrée.
+        let Shape::Rect { angle, .. } = d.get(rect).unwrap().shape else { panic!() };
+        assert!(angle.abs() < 1e-9);
+        assert!(d.remove_crop());
+        assert_eq!(d.rotation, 12.0);
+        let Shape::Length { a, b } = d.get(id).unwrap().shape else { panic!() };
+        assert!(a.dist(Pt::new(40., 40.)) < 1e-9 && b.dist(Pt::new(70., 40.)) < 1e-9);
+    }
+
+    /// Des cadres inclinés successifs ne font pas grossir l'image sans fin :
+    /// un cadre dont la composition dépasserait l'emprise permise par l'image
+    /// d'avant recadrage est refusé.
+    #[test]
+    fn recadrages_inclines_successifs_bornes() {
+        let base = (100, 100);
+        let mut d = Document::new();
+        // Image déjà recadrée à 45°, presque à la limite permise.
+        d.crop = Some(Crop { origin: Pt::new(50.0, -84.0), angle: 45.0, size: (190, 190) });
+        assert!(d.crop.as_ref().unwrap().fits(base));
+        // Nouveau cadre à 45° sur presque toute l'image recadrée : ~268 px de côté.
+        let corner = |x, y| crate::geometry::from_frame(Pt::new(x, y), 45.0);
+        let (a, b) = (corner(1.0, -133.0), corner(267.0, 133.0));
+        let mut e = d.clone();
+        assert!(!d.crop_within(a, b, 45.0, (190, 190), Some(base)));
+        assert_eq!(d.crop.as_ref().unwrap().size, (190, 190), "rien n'a changé");
+        // Sans borne connue (appel direct), il passerait.
+        assert!(e.crop_to(a, b, 45.0, (190, 190)));
+        assert!(!e.crop.as_ref().unwrap().fits(base));
+    }
+
+    /// Corriger la perspective d'une image recadrée : le recadrage (pris dans
+    /// l'ancienne image) est retiré et les mesures repassent par la photo.
+    #[test]
+    fn perspective_apres_recadrage() {
+        meteroscope_i18n::set_language("fr");
+        let mut d = Document::new();
+        let id = d.add(Shape::Marker { p: Pt::new(50., 50.) });
+        assert!(d.crop_to(Pt::new(20., 20.), Pt::new(80., 80.), 0.0, (100, 100)));
+        // Coins d'un carré dans l'image recadrée : la correction est l'identité
+        // (à une translation près) dans la photo.
+        let quad = [Pt::new(10., 10.), Pt::new(50., 10.), Pt::new(50., 50.), Pt::new(10., 50.)];
+        assert!(d.correct_perspective(quad, (100, 100), Some((40.0, 40.0, "mm"))));
+        assert_eq!(d.crop, None);
+        let p = d.perspective.as_ref().unwrap();
+        assert!(p.src[0].dist(Pt::new(30., 30.)) < 1e-9, "coins reportés dans la photo : {:?}", p.src);
+        let Shape::Marker { p: m } = d.get(id).unwrap().shape else { panic!() };
+        let expected = p.homography().unwrap().apply(Pt::new(50., 50.));
+        assert!(m.dist(expected) < 1e-6);
+        assert!(d.undo());
+        assert!(d.crop.is_some() && d.perspective.is_none());
+    }
+
+    /// Réglage d'affichage : un geste (glisser) ne fait qu'un pas d'annulation.
+    #[test]
+    fn reglage_d_affichage_un_pas_par_geste() {
+        let mut d = Document::new();
+        let a = |b: f32| ImageAdjust { brightness: b, ..Default::default() };
+        assert!(d.set_adjust(a(0.1), false));
+        assert!(d.set_adjust(a(0.2), true));
+        assert!(d.set_adjust(a(0.3), true));
+        assert!(!d.set_adjust(a(0.3), true));
+        assert!(d.set_adjust(ImageAdjust { invert: true, ..a(0.3) }, false));
+        assert!(d.undo());
+        assert_eq!(d.adjust, a(0.3));
+        assert!(d.undo());
+        assert!(d.adjust.is_neutral() && !d.can_undo());
+        assert!(d.redo());
+        assert_eq!(d.adjust, a(0.3));
+    }
+
+    /// Recadrage et réglage sont écrits seulement s'ils existent, et relus.
+    #[test]
+    fn recadrage_et_reglage_serialises() {
+        let mut d = Document::new();
+        let json = serde_json::to_value(&d).unwrap();
+        assert!(json.get("crop").is_none() && json.get("adjust").is_none());
+        d.crop_to(Pt::new(1., 2.), Pt::new(30., 40.), 0.0, (100, 100));
+        d.set_adjust(ImageAdjust { contrast: 0.5, grayscale: true, ..Default::default() }, false);
+        let back: Document = serde_json::from_str(&serde_json::to_string(&d).unwrap()).unwrap();
+        assert_eq!((back.crop, back.adjust), (d.crop.clone(), d.adjust));
     }
 }

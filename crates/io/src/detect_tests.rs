@@ -391,3 +391,34 @@ fn zone_vide() {
     assert!(!p.is_empty());
     assert_eq!(p.histogram().iter().sum::<u64>(), 800);
 }
+
+/// Marges transparentes (image recadrée de biais) : hors de l'histogramme et
+/// comptées comme fond. Un objet sombre qui les touche n'est pas collé à un
+/// faux « objet » noir qui toucherait le bord, et le seuil d'Otsu ne voit
+/// que l'image.
+#[test]
+fn marges_transparentes_comptees_comme_fond() {
+    // Fond clair, disque sombre qui touche une marge transparente (noire) à gauche.
+    let mut img = disks(200, 120, FG, BG, &[(48.0, 60.0, 20.0)]);
+    for y in 0..120 {
+        for x in 0..30 {
+            img.put_pixel(x, y, image::Rgba([0, 0, 0, 0]));
+        }
+    }
+    for smooth in [false, true] {
+        let prep = prepare(&img, None, u32::MAX, smooth);
+        let hist = prep.histogram();
+        assert_eq!(hist.iter().sum::<u64>(), 170 * 120, "seuls les pixels opaques comptent");
+        let t = prep.otsu();
+        assert!((BG..FG).contains(&t), "Otsu {t}");
+        let det = detect(&prep, &DetectParams { exclude_border: true, ..params(t, false) }, true);
+        assert_eq!(det.objects.len(), 1, "smooth = {smooth} : {:?}", det.objects.iter().map(|o| (o.centroid, o.area)).collect::<Vec<_>>());
+        let o = &det.objects[0];
+        // Le disque, coupé par la marge, sans la marge.
+        assert!(o.area < disk_pixels(48.0, 60.0, 20.0) && o.area > 900.0, "{}", o.area);
+        assert!(o.polygon.iter().all(|p| p.x >= 29.0), "le contour ne déborde pas dans la marge");
+    }
+    // Réduit (blocs) : même règle.
+    let prep = prepare(&img, None, 50, false);
+    assert!(prep.binarize(prep.otsu(), false).iter().filter(|b| **b).count() > 0);
+}

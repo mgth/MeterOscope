@@ -50,7 +50,7 @@ impl ProfileView {
     }
 
     /// Met à jour les résultats de tous les profils du document à partir de
-    /// l'image d'origine (jamais l'image réglée en luminosité/contraste).
+    /// l'image de travail non réglée (jamais l'image réglée pour l'affichage).
     pub fn sync(&mut self, doc: &mut Document, image: &image::RgbaImage) {
         self.cache.retain(|id, _| doc.get(*id).is_some());
         for m in &mut doc.measurements {
