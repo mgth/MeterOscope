@@ -56,6 +56,84 @@ fn palette_groupe_les_outils_semblables() {
     assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
 }
 
+/// Palette avec un pas de temps fixe, pour simuler un appui long.
+fn palette_harness_timed() -> Harness<'static, (Tool, GroupTools)> {
+    Harness::builder().with_step_dt(0.05).build_ui_state(
+        |ui, (tool, memory): &mut (Tool, GroupTools)| {
+            tool_palette(ui, tool, memory);
+        },
+        (Tool::Select, GroupTools::default()),
+    )
+}
+
+fn pointer(harness: &Harness<'static, (Tool, GroupTools)>, pos: egui::Pos2, pressed: bool) {
+    harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+}
+
+/// Appui maintenu sur le bouton d'un groupe pendant `secs` secondes.
+fn hold(harness: &mut Harness<'static, (Tool, GroupTools)>, label: &str, secs: f32) -> egui::Pos2 {
+    let at = harness.get_by_label(label).rect().center();
+    harness.hover_at(at);
+    harness.step();
+    pointer(harness, at, true);
+    for _ in 0..(secs / 0.05).ceil() as usize {
+        harness.step();
+    }
+    at
+}
+
+#[test]
+fn appui_long_puis_glisser_jusqu_a_l_outil() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    // Appui court : rien ne s'ouvre encore.
+    hold(&mut harness, "Cercle", 0.2);
+    assert!(harness.query_by_label("Cercle 3 points").is_none());
+    // Appui long : le volet s'ouvre, bouton toujours enfoncé.
+    for _ in 0..6 {
+        harness.step();
+    }
+    let target = harness.get_by_label("Cercle 3 points").rect().center();
+    // On glisse jusqu'à l'outil et on relâche dessus.
+    harness.hover_at(target);
+    harness.step();
+    pointer(&harness, target, false);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+    assert!(harness.query_by_label("Cercle").is_none(), "le volet se referme et le bouton montre l'outil choisi");
+}
+
+#[test]
+fn appui_long_relache_sur_place_puis_clic() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    let at = hold(&mut harness, "Cercle", 0.6);
+    // Relâché sur place : ce n'est pas un clic, le volet reste ouvert.
+    pointer(&harness, at, false);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Select);
+    harness.get_by_label("Cercle 3 points").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+}
+
+#[test]
+fn clic_court_sur_un_groupe_choisit_son_outil() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    harness.get_by_label("Cercle").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle));
+    assert!(harness.query_by_label("Cercle 3 points").is_none(), "pas de volet pour un clic court");
+}
+
 #[test]
 fn palette_montre_l_outil_retenu_au_lancement() {
     meteroscope_i18n::set_language("fr");

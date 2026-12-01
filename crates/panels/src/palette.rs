@@ -305,8 +305,19 @@ fn group_button(ui: &mut Ui, group: &ToolGroup, tool: &mut Tool, memory: &GroupT
         return;
     }
 
-    let open_flyout = response.secondary_clicked() || response.long_touched() || (response.clicked() && active);
-    if response.clicked() && !active {
+    // Appui long : le volet s'ouvre bouton encore enfoncé. On choisit alors
+    // l'outil en glissant jusqu'à lui et en relâchant dessus, ou on relâche
+    // sur place (le volet reste ouvert) et on clique l'outil voulu.
+    let armed_id = response.id.with("appui_long");
+    let was_armed = ui.data(|d| d.get_temp::<bool>(armed_id)).unwrap_or(false);
+    let long_press = !was_armed && response.is_pointer_button_down_on() && held_long_enough(ui);
+    let armed = was_armed || long_press;
+    let (pointer, down, released) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.primary_released()));
+
+    // Le relâchement d'un appui long n'est pas un clic sur le bouton.
+    let clicked = response.clicked() && !armed;
+    let open_flyout = response.secondary_clicked() || response.long_touched() || long_press || (clicked && active);
+    if clicked && !active {
         *tool = shown;
     }
     Popup::from_response(&response)
@@ -320,12 +331,42 @@ fn group_button(ui: &mut Ui, group: &ToolGroup, tool: &mut Tool, memory: &GroupT
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 for &t in group.tools {
-                    if tool_button(ui, t, *tool == t, None).clicked() {
+                    let r = tool_button(ui, t, *tool == t, None);
+                    let under = armed && pointer.is_some_and(|p| r.rect.contains(p));
+                    if under && down {
+                        // Glisser en cours : l'outil sous le pointeur est mis en évidence.
+                        ui.painter().rect_stroke(r.rect, 6.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
+                    }
+                    if r.clicked() || (under && released) {
                         *tool = t;
+                        ui.close();
                     }
                 }
             });
         });
+    // L'appui long se termine au relâchement, où qu'il ait lieu.
+    let still_armed = armed && !released && (down || response.is_pointer_button_down_on());
+    if still_armed != was_armed {
+        ui.data_mut(|d| d.insert_temp(armed_id, still_armed));
+    }
+}
+
+/// Durée d'un appui long sur un bouton de groupe (secondes).
+const LONG_PRESS: f64 = 0.35;
+
+/// L'appui en cours dure depuis au moins [`LONG_PRESS`] sans que le pointeur
+/// se soit éloigné ; sinon, demande à être réveillé quand il l'aura atteinte.
+fn held_long_enough(ui: &Ui) -> bool {
+    let (held, moved) = ui.input(|i| (i.pointer.press_start_time().map(|t| i.time - t), i.pointer.is_decidedly_dragging()));
+    match held {
+        Some(_) if moved => false,
+        Some(h) if h >= LONG_PRESS => true,
+        Some(h) => {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(LONG_PRESS - h));
+            false
+        }
+        None => false,
+    }
 }
 
 /// Espace vertical entre deux boutons.
