@@ -1284,6 +1284,14 @@ impl eframe::App for MeterOscopeApp {
                 if let Some((a, b)) = out.calibration_segment {
                     self.calibration.open(a.dist(b));
                 }
+                // Coins retouchés sur l'image : la boîte ouverte corrigera ce
+                // quadrilatère. S'il a disparu (autre outil choisi dans la
+                // palette, restée accessible), la boîte se ferme sans rien appliquer.
+                match self.canvas.perspective_quad() {
+                    Some(q) => self.perspective.set_quad(q),
+                    None if out.perspective_quad.is_none() => self.perspective.cancel(),
+                    None => {}
+                }
                 if let (Some(quad), Some(img)) = (out.perspective_quad, &self.image) {
                     if meteroscope_core::perspective::order_quad(quad, self.doc.rotation).is_some() {
                         self.perspective.open(quad, img.dimensions());

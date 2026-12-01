@@ -119,6 +119,8 @@ enum GestureKind {
     Void,
     /// Appui droit : clic = terminer le tracé, glisser = vue.
     Secondary,
+    /// Coin `idx` du quadrilatère de perspective, retouché avant validation.
+    QuadCorner(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -156,8 +158,11 @@ pub struct Canvas {
     /// Dernier segment d'étalonnage tracé (affiché tant que l'outil Échelle est actif).
     calib_seg: Option<(Pt, Pt)>,
     /// Dernier quadrilatère de perspective cliqué (affiché tant que
-    /// l'application ne l'a pas traité : boîte de dialogue ouverte).
+    /// l'application ne l'a pas traité : boîte de dialogue ouverte). Ses
+    /// coins se déplacent encore à la souris jusqu'à la validation.
     persp_quad: Option<[Pt; 4]>,
+    /// Coin du quadrilatère sous le pointeur.
+    hover_corner: Option<usize>,
     gesture: Option<Gesture>,
     last_click: Option<(f64, Pos2)>,
     /// Rectangles des étiquettes de la dernière frame (clic sur une étiquette).
@@ -202,6 +207,7 @@ impl Default for Canvas {
             draft: Draft::new(ShapeKind::Length),
             calib_seg: None,
             persp_quad: None,
+            hover_corner: None,
             gesture: None,
             last_click: None,
             label_rects: Vec::new(),
@@ -369,6 +375,32 @@ impl Canvas {
     /// ou abandonnée par l'application).
     pub fn clear_perspective_quad(&mut self) {
         self.persp_quad = None;
+        if matches!(self.gesture.as_ref().map(|g| g.kind), Some(GestureKind::QuadCorner(_))) {
+            self.gesture = None;
+        }
+    }
+
+    /// Quadrilatère de perspective en attente de validation, coins retouchés
+    /// compris.
+    pub fn perspective_quad(&self) -> Option<[Pt; 4]> {
+        self.persp_quad
+    }
+
+    /// Le quadrilatère de perspective attend sa validation : ses coins se
+    /// déplacent à la souris.
+    fn quad_editable(&self) -> bool {
+        self.tool == Tool::Perspective && self.persp_quad.is_some() && !self.draft.is_active()
+    }
+
+    /// Coin du quadrilatère en attente le plus proche de `pos` (écran), à
+    /// portée de clic.
+    fn quad_corner_at(&self, pos: Pos2, xf: Xf) -> Option<usize> {
+        let q = self.persp_quad.filter(|_| self.quad_editable())?;
+        (0..4)
+            .map(|i| (i, xf.to_screen(q[i]).distance(pos)))
+            .filter(|(_, d)| *d <= HANDLE_TOL + 3.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
     }
 
     /// Aide contextuelle d'une ligne pour la barre d'état, selon l'outil et
@@ -469,7 +501,9 @@ impl Canvas {
             Tool::Draw(k) => k != ShapeKind::Marker,
             Tool::Straighten | Tool::Crop => true,
             // Les coins s'aimantent ; plus rien à poser tant que le dialogue est ouvert.
-            Tool::Perspective => self.persp_quad.is_none(),
+            Tool::Perspective => {
+                self.persp_quad.is_none() || matches!(self.gesture.as_ref().map(|g| g.kind), Some(GestureKind::QuadCorner(_)))
+            }
         };
         match (snapping, self.snap) {
             (false, _) => s.to_owned(),
@@ -593,6 +627,10 @@ impl Canvas {
             (Tool::Select, None, Some(p)) if !space => self.hit(doc, p, xf),
             _ => None,
         };
+        self.hover_corner = match (&self.gesture, hover_in) {
+            (None, Some(p)) if !space => self.quad_corner_at(p, xf),
+            _ => None,
+        };
         if let Some(p) = hover_in {
             let ip = xf.to_image(p);
             if ip.x >= 0.0 && ip.y >= 0.0 && ip.x <= w as f64 && ip.y <= h as f64 {
@@ -620,7 +658,7 @@ impl Canvas {
         let draw_tool = draft_kind(self.tool).is_some();
         // Repère d'aimantation : celui de la poignée déplacée (calculé au
         // glisser) ou celui du point sous le curseur pendant un tracé.
-        if !matches!(self.gesture, Some(Gesture { kind: GestureKind::Handle(..), dragged: true, .. })) {
+        if !matches!(self.gesture, Some(Gesture { kind: GestureKind::Handle(..) | GestureKind::QuadCorner(_), dragged: true, .. })) {
             self.snap = None;
         }
         let preview_pt = pointer.filter(|_| draw_tool).map(|p| {
@@ -638,6 +676,13 @@ impl Canvas {
             && let Some(q) = self.persp_quad
         {
             self.paint_draft(&painter, xf, &q, None);
+            if self.quad_editable() {
+                let held = match self.gesture.as_ref().map(|g| g.kind) {
+                    Some(GestureKind::QuadCorner(i)) => Some(i),
+                    _ => self.hover_corner,
+                };
+                render::paint_handles(&painter, xf, &q, held);
+            }
         }
         if draw_tool {
             let pts = self.draft.preview(preview_pt);
@@ -661,11 +706,20 @@ impl Canvas {
             && let Some(cur) = pointer
         {
             let mag = (xf.zoom * 4.0).clamp(2.0, 48.0);
-            let panning = space || self.gesture.as_ref().is_some_and(|g| g.dragged && !matches!(g.kind, GestureKind::Handle(..) | GestureKind::Draw));
+            let panning = space
+                || self.gesture.as_ref().is_some_and(|g| g.dragged && !matches!(g.kind, GestureKind::Handle(..) | GestureKind::Draw | GestureKind::QuadCorner(_)));
             if draw_tool && !panning && let Some(p) = preview_pt {
                 let pts = self.draft.preview(Some(p));
                 render::paint_loupe(&painter, tex.id(), [w, h], self.baked, xf, p, cur, rect, mag, |lp, lxf| {
                     self.paint_draft(lp, lxf, &pts, None);
+                    if let Some(s) = snap_mark {
+                        render::paint_snap(lp, lxf.to_screen(s.pt), s.kind);
+                    }
+                });
+            } else if let (Some(Gesture { kind: GestureKind::QuadCorner(i), dragged: true, .. }), Some(q)) = (&self.gesture, self.persp_quad) {
+                let i = *i;
+                render::paint_loupe(&painter, tex.id(), [w, h], self.baked, xf, q[i], cur, rect, mag, |lp, lxf| {
+                    self.paint_draft(lp, lxf, &q, None);
                     if let Some(s) = snap_mark {
                         render::paint_snap(lp, lxf.to_screen(s.pt), s.kind);
                     }
@@ -737,12 +791,16 @@ impl Canvas {
                 GestureKind::Pan => CursorIcon::Grabbing,
                 GestureKind::Void | GestureKind::Secondary if g.dragged => CursorIcon::Grabbing,
                 GestureKind::Handle(..) => CursorIcon::Crosshair,
+                GestureKind::QuadCorner(_) => CursorIcon::Grabbing,
                 GestureKind::Body(_) => CursorIcon::Move,
                 GestureKind::Draw => CursorIcon::Crosshair,
                 _ => CursorIcon::Default,
             };
         }
         if space {
+            return CursorIcon::Grab;
+        }
+        if self.hover_corner.is_some() {
             return CursorIcon::Grab;
         }
         match (self.tool, self.hover_hit) {
@@ -798,6 +856,16 @@ impl Canvas {
                         doc.selected = Some(id);
                         self.active_handle = None;
                         GestureKind::Body(id)
+                    }
+                    None => GestureKind::Void,
+                },
+                // Quadrilatère en attente : on en retouche les coins ; ailleurs,
+                // l'appui déplace la vue (Échap pour recommencer).
+                Tool::Perspective if self.quad_editable() => match self.quad_corner_at(pos, xf) {
+                    Some(i) => {
+                        let c = self.persp_quad.map(|q| q[i]).unwrap_or(ip);
+                        grab = (c.x - ip.x, c.y - ip.y);
+                        GestureKind::QuadCorner(i)
                     }
                     None => GestureKind::Void,
                 },
@@ -869,6 +937,13 @@ impl Canvas {
                     }
                     _ => return,
                 },
+                GestureKind::QuadCorner(i) => {
+                    let p = Pt::new(ip.x + g.grab.0, ip.y + g.grab.1);
+                    self.snap = self.find_snap(doc, p, xf, None);
+                    if let Some(q) = &mut self.persp_quad {
+                        q[i] = snap::snap_or(self.snap, p, |p| p);
+                    }
+                }
                 GestureKind::Draw => {}
             }
         }

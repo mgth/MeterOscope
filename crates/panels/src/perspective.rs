@@ -3,7 +3,7 @@
 use meteroscope_i18n::tr;
 use crate::calibration::UNITS;
 use crate::format::parse_number;
-use egui::{Align, Button, ComboBox, Context, Id, Key, Layout, Modal, RichText, TextEdit, vec2};
+use egui::{Align, Align2, Button, ComboBox, Context, Id, Key, Layout, Popup, RichText, TextEdit, Window, vec2};
 use meteroscope_core::{Document, Pt};
 
 /// Résultat de la lecture du formulaire.
@@ -102,6 +102,15 @@ impl PerspectiveDialog {
         self.quad.is_some()
     }
 
+    /// Coins retouchés sur l'image pendant que la boîte est ouverte : c'est
+    /// ce quadrilatère que la validation corrigera.
+    pub fn set_quad(&mut self, quad: [Pt; 4]) {
+        if self.quad.is_some_and(|q| q != quad) {
+            self.quad = Some(quad);
+            self.refused = false;
+        }
+    }
+
     /// Ferme la boîte sans rien appliquer.
     pub fn cancel(&mut self) {
         self.quad = None;
@@ -150,11 +159,21 @@ impl PerspectiveDialog {
         let mut validate = false;
         let mut cancel = false;
 
-        let modal = Modal::new(Id::unique("meteroscope_dialogue_perspective")).show(ctx, |ui| {
+        // Fenêtre non modale, dans un coin : l'image reste accessible pour
+        // retoucher les coins du quadrilatère avant de valider.
+        Window::new(tr!("persp.title"))
+            .id(Id::unique("meteroscope_dialogue_perspective"))
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::RIGHT_TOP, vec2(-16.0, 16.0))
+            .show(ctx, |ui| {
             ui.set_width(360.0);
             ui.heading(tr!("persp.title"));
             ui.add_space(4.0);
             ui.label(RichText::new(tr!("persp.intro")).weak());
+            ui.add_space(4.0);
+            ui.label(RichText::new(tr!("persp.adjust")).weak());
             ui.add_space(10.0);
             ui.label(tr!("persp.real_size"));
             ui.add_space(2.0);
@@ -231,7 +250,7 @@ impl PerspectiveDialog {
 
         // Clavier : Entrée valide, Échap annule (sauf si une liste déroulante est ouverte).
         let fresh = std::mem::take(&mut self.fresh);
-        if !modal.any_popup_open && !fresh {
+        if !Popup::is_any_open(ctx) && !fresh {
             if ctx.input(|i| i.key_pressed(Key::Enter)) {
                 validate = true;
             }
@@ -306,5 +325,30 @@ mod tests {
         assert!(!dlg.validate(&mut doc) && dlg.is_open() && !doc.can_undo());
         dlg.cancel();
         assert!(!dlg.is_open());
+    }
+
+    #[test]
+    fn coins_retouches_pendant_la_saisie() {
+        meteroscope_i18n::set_language("fr");
+        let quad = [Pt::new(150., 120.), Pt::new(620., 180.), Pt::new(560., 470.), Pt::new(90., 380.)];
+        // Quadrilatère d'abord inutilisable (deux coins alignés), retouché ensuite.
+        let flat = [quad[0], quad[1], quad[0].lerp(quad[1], 0.5), quad[3]];
+        let mut doc = Document::new();
+        let mut dlg = PerspectiveDialog::default();
+        dlg.set_quad(quad);
+        assert!(!dlg.is_open(), "rien à retoucher tant que la boîte est fermée");
+        dlg.open(flat, (800, 600));
+        dlg.set_input("297", "210", "mm");
+        assert!(!dlg.validate(&mut doc) && dlg.refused);
+        dlg.set_quad(quad);
+        assert!(!dlg.refused, "un coin déplacé efface le refus");
+        assert!(dlg.validate(&mut doc));
+        // C'est bien le quadrilatère retouché qui est corrigé.
+        let mut expected = Document::new();
+        let mut fresh = PerspectiveDialog::default();
+        fresh.open(quad, (800, 600));
+        fresh.set_input("297", "210", "mm");
+        assert!(fresh.validate(&mut expected));
+        assert_eq!(doc.perspective, expected.perspective);
     }
 }
