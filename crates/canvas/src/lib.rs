@@ -13,6 +13,8 @@
 //!   droit terminent un chemin ou une surface, Retour arrière retire le
 //!   dernier point ;
 //! - outil Sélection : clic pour sélectionner, glisser une poignée ou le corps ;
+//!   flèches : déplacer la sélection d'un pixel image (Maj : dix), ou
+//!   seulement la poignée cliquée en dernier (poignée active) ;
 //! - outil Redresser : tracer un segment le long d'une ligne qui doit être
 //!   horizontale ou verticale ; la vue pivote (`Document::rotation`), l'image
 //!   et les coordonnées des mesures restent inchangées ;
@@ -22,6 +24,7 @@
 mod annotate;
 mod draft;
 mod edit;
+mod keys;
 mod render;
 mod snap;
 mod view;
@@ -40,6 +43,7 @@ use meteroscope_core::measure::format_number;
 use meteroscope_core::{Calibration, Document, PALETTE, Pt, Shape, ShapeKind, Tool};
 use view::{View, Xf};
 
+pub use keys::{DUPLICATE_OFFSET_KEY, DUPLICATE_SCREEN_OFFSET, SELECTION_KEY};
 pub use view::{MAX_ZOOM, MIN_ZOOM};
 
 /// Épaisseur de base des traits des mesures et annotations (pixels écran) :
@@ -153,6 +157,15 @@ pub struct Canvas {
     /// Rectangles des étiquettes de la dernière frame (clic sur une étiquette).
     label_rects: Vec<(u64, Rect)>,
     has_selection: bool,
+    /// Poignée cliquée en dernier sur la mesure sélectionnée : les flèches
+    /// ne déplacent qu'elle. Oubliée quand la sélection change ou au clic
+    /// sur le corps.
+    active_handle: Option<(u64, usize)>,
+    /// Document ([`Document::uid`]) où la poignée active a été choisie (les
+    /// ids se recoupent d'une image de la série à l'autre).
+    active_doc: u64,
+    /// Rafale de flèches en cours (un seul pas d'annulation).
+    burst: Option<keys::Burst>,
     hover_hit: Option<Hit>,
     shift: bool,
     /// Alt maintenu : aimantation désactivée.
@@ -187,6 +200,9 @@ impl Default for Canvas {
             last_click: None,
             label_rects: Vec::new(),
             has_selection: false,
+            active_handle: None,
+            active_doc: 0,
+            burst: None,
             hover_hit: None,
             shift: false,
             alt: false,
@@ -243,6 +259,7 @@ impl Canvas {
     /// Change d'outil (annule un tracé en cours).
     pub fn set_tool(&mut self, tool: Tool) {
         self.tool = tool;
+        self.active_handle = None;
         self.draft = new_draft(tool);
         self.persp_quad = None;
         if self.gesture.as_ref().is_some_and(|g| g.kind == GestureKind::Draw) {
@@ -357,6 +374,8 @@ impl Canvas {
             Tool::Select => {
                 if matches!(self.gesture.as_ref().map(|g| g.kind), Some(GestureKind::Handle(..))) {
                     tr!("hint.select.drag_handle")
+                } else if self.active_handle.is_some() {
+                    tr!("hint.select.handle_active")
                 } else if self.has_selection {
                     tr!("hint.select.selected")
                 } else {
@@ -550,8 +569,13 @@ impl Canvas {
             }
         }
 
-        // Survol.
+        // Flèches : poignée active ou sélection.
         let xf = self.xf();
+        self.sync_active_handle(ui, doc, xf);
+        self.keyboard_nudge(ui, doc, &events, time, xf);
+        self.publish_duplicate_offset(ui, xf);
+
+        // Survol.
         let hover_in = hover.filter(|p| rect.contains(*p) && hovering);
         self.hover_hit = match (self.tool, &self.gesture, hover_in) {
             (Tool::Select, None, Some(p)) if !space => self.hit(doc, p, xf),
@@ -754,10 +778,13 @@ impl Canvas {
                             grab = (h.x - ip.x, h.y - ip.y);
                         }
                         self.handle_snaps = handle_snaps(doc, id, i);
+                        self.active_handle = Some((id, i));
+                        self.active_doc = doc.uid();
                         GestureKind::Handle(id, i)
                     }
                     Some(Hit::Body(id)) => {
                         doc.selected = Some(id);
+                        self.active_handle = None;
                         GestureKind::Body(id)
                     }
                     None => GestureKind::Void,
@@ -863,7 +890,10 @@ impl Canvas {
                 let step = self.draft.finish();
                 self.apply(step, doc);
             }
-            GestureKind::Void if !g.dragged => doc.selected = None,
+            GestureKind::Void if !g.dragged => {
+                doc.selected = None;
+                self.active_handle = None;
+            }
             // Double-clic sur une annotation : modifier son texte.
             GestureKind::Body(id) | GestureKind::Handle(id, _) if !g.dragged => {
                 let double =
@@ -955,7 +985,7 @@ impl Canvas {
             let hot = match (&self.gesture, self.hover_hit) {
                 (Some(Gesture { kind: GestureKind::Handle(id, i), .. }), _) if *id == m.id => Some(*i),
                 (None, Some(Hit::Handle(id, i))) if id == m.id => Some(i),
-                _ => None,
+                _ => self.active_handle.filter(|(id, _)| *id == m.id).map(|(_, i)| i),
             };
             let gap = xf.img_len(ROTATE_GAP);
             let mut hs = edit::handles(&m.shape, gap);

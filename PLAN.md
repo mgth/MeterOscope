@@ -71,7 +71,11 @@ Statistiques par type, et par groupe s'il y en a : n, moyenne, écart-type, min,
   remarquable le plus proche (points de contrôle, coins, milieux, centres, intersections) ;
   Alt la désactive.
 - **Groupes** : groupe facultatif par mesure, liste « par groupe », statistiques par groupe,
-  colonne Groupe au CSV ; sélection multiple dans la liste (Ctrl/Maj+clic).
+  colonne Groupe au CSV ; sélection multiple dans la liste (Ctrl/Maj+clic, Ctrl+A).
+- **Édition au clavier** : Ctrl+D duplique la sélection (copie décalée de quelques pixels écran,
+  même couleur et groupe) ; les flèches la déplacent d'un pixel image (Maj : dix), ou seulement la
+  poignée cliquée en dernier ; une rafale de flèches ne fait qu'un pas d'annulation. Couleur
+  libre (sélecteur) à côté de la palette.
 - **Série d'images** : plusieurs images dans un même projet (format version 2), bande de
   vignettes, échelle commune (une image à perspective corrigée garde la sienne), CSV et statistiques consolidés, images annotées de toute la série.
 - **Détection par seuillage** : seuil d'Otsu, objets clairs ou sombres, filtres d'aire, objets

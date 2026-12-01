@@ -7,8 +7,8 @@ use crate::group_ui::group_editor;
 use crate::icons::{paint_cross, paint_eye};
 use egui::text::CCursorRange;
 use egui::{
-    Align, Button, CollapsingHeader, Color32, Frame, Grid, Key, Label, Layout, Popup, Rect, RichText, ScrollArea,
-    Modifiers, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2, vec2,
+    Align, Button, CollapsingHeader, Color32, Frame, Grid, Key, KeyboardShortcut, Label, Layout, Popup,
+    PopupCloseBehavior, Rect, RichText, ScrollArea, Modifiers, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2, vec2,
 };
 use meteroscope_core::measure::format_number;
 use meteroscope_core::{Document, Measurement, PALETTE, Quantity, ScalePresets, Shape, ShapeKind, Stats};
@@ -31,6 +31,21 @@ struct ListState {
     by_group: bool,
     /// Groupes repliés dans la liste.
     collapsed: Vec<String>,
+    /// Couleur libre en cours de réglage (voir [`free_color_apply`]).
+    color_burst: Option<ColorBurst>,
+}
+
+/// Réglage continu d'une couleur libre : tant que le sélecteur reste tenu
+/// (bouton enfoncé sur le carré, la barre ou une valeur), sur les mêmes
+/// mesures du même document sans autre modification entre-temps, les
+/// changements forment un seul pas d'annulation. Relâcher ou fermer le
+/// sélecteur le termine.
+#[derive(Clone)]
+struct ColorBurst {
+    ids: Vec<u64>,
+    /// [`Document::uid`] et révision après le dernier changement.
+    doc: u64,
+    revision: u64,
 }
 
 /// Clé (mémoire temporaire d'egui) de la sélection multiple : mesures
@@ -41,17 +56,16 @@ fn multi_id() -> egui::Id {
     egui::Id::unique("meteroscope_selection_multiple")
 }
 
-/// Sélection multiple gardée d'une frame à l'autre, avec l'empreinte du
-/// document où elle a été faite.
+/// Sélection multiple gardée d'une frame à l'autre, avec le document où
+/// elle a été faite.
 #[derive(Clone, Default)]
 struct Multi {
     ids: Vec<u64>,
-    /// Adresse du tableau des mesures du document (voir [`Multi::same_doc`]).
-    buf: usize,
-    /// Identifiant, nom et forme des mesures que la liste retient (sélection
-    /// multiple, ancre de Maj + clic, renommage), relevés à la fin de chaque
-    /// frame du panneau.
-    marks: Vec<(u64, String, Shape)>,
+    /// [`Document::uid`] du document. Les identifiants de mesures se
+    /// recoupent d'un document à l'autre (images d'une série, caméra) et
+    /// l'application les échange sans prévenir le panneau ; l'identité suit
+    /// le document échangé et survit à annuler/rétablir.
+    doc: u64,
 }
 
 impl Multi {
@@ -59,26 +73,30 @@ impl Multi {
         ctx.data(|d| d.get_temp(multi_id())).unwrap_or_default()
     }
 
-    /// Le document est celui de la frame précédente. Les identifiants, et
-    /// parfois des mesures entières, se recoupent d'un document à l'autre
-    /// (images d'une série, caméra) ; l'application les échange sans prévenir
-    /// le panneau. Le tableau des mesures, lui, suit son document quand on
-    /// les échange (`mem::swap`) : même adresse, même document. Elle change
-    /// aussi quand le tableau est réalloué (ajout, annulation), ce qui ne
-    /// coûte que la sélection multiple. Les mesures retenues, dont une au
-    /// moins doit être restée identique (une édition entre deux frames n'en
-    /// touche qu'une), écartent le cas d'une adresse libérée puis reprise par
-    /// le tableau d'un autre document.
+    /// Le document est celui de la frame précédente.
     fn same_doc(&self, doc: &Document) -> bool {
-        self.marks.is_empty()
-            || (self.buf == buf_of(doc)
-                && self.marks.iter().any(|(id, name, shape)| doc.get(*id).is_some_and(|m| m.name == *name && m.shape == *shape)))
+        self.doc == doc.uid()
     }
 }
 
-/// Adresse du tableau des mesures de `doc`.
-fn buf_of(doc: &Document) -> usize {
-    doc.measurements.as_ptr() as usize
+/// Clés partagées avec la vue image (`meteroscope_canvas::SELECTION_KEY` et
+/// `DUPLICATE_OFFSET_KEY`, mêmes chaînes) : les deux crates ne dépendent
+/// pas l'une de l'autre. La liste publie à chaque frame la sélection
+/// multiple, que les flèches de la vue déplacent ; la vue publie le décalage
+/// en pixels image qui paraît de quelques pixels à l'écran (Ctrl+D).
+const SELECTION_KEY: &str = "meteroscope_selection_publiee";
+const DUPLICATE_OFFSET_KEY: &str = "meteroscope_decalage_copie";
+/// Décalage d'une copie (pixels image) avant le premier affichage de la vue.
+const DUPLICATE_FALLBACK: (f64, f64) = (10.0, 10.0);
+
+/// Les raccourcis de la liste peuvent agir : aucun champ de texte n'a le
+/// focus, aucun dialogue modal n'est ouvert, et aucun geste souris n'est en
+/// cours (un glisser dans la vue ne doit pas être coupé en deux pas
+/// d'annulation par une copie).
+fn keys_free(ctx: &egui::Context) -> bool {
+    !ctx.egui_wants_keyboard_input()
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+        && !ctx.input(|i| i.pointer.any_down())
 }
 
 /// Mesures sélectionnées : la sélection multiple de la liste si elle
@@ -104,6 +122,8 @@ enum RowAction {
     CommitRename(String),
     CancelRename,
     SetColor([u8; 3]),
+    /// Couleur choisie au sélecteur libre (changements successifs regroupés).
+    FreeColor([u8; 3]),
     ToggleVisible,
     Remove,
     SetGroup(String),
@@ -113,6 +133,13 @@ enum RowAction {
     /// Actions sur toute la sélection multiple.
     MultiGroup(String),
     MultiColor([u8; 3]),
+    MultiFreeColor([u8; 3]),
+    /// Le sélecteur de couleur libre est tenu à cette frame.
+    ColorHeld,
+    /// Dupliquer la sélection (id 0), ou la ligne visée si elle n'en fait pas partie.
+    Duplicate,
+    /// Sélectionner toutes les mesures (Ctrl+A).
+    SelectAll,
     MultiVisible(bool),
     MultiRemove,
     ClearMulti,
@@ -152,7 +179,7 @@ fn panel(ui: &mut Ui, doc: &mut Document, presets: Option<&mut ScalePresets>) ->
 
     let groups = doc.groups();
     ui.horizontal(|ui| {
-        ui.label(RichText::new(tr!("panel.measurements")).strong());
+        ui.label(RichText::new(tr!("panel.measurements")).strong()).on_hover_text(tr!("panel.measurements_tip"));
         if !doc.measurements.is_empty() {
             ui.label(RichText::new(format!("({})", doc.measurements.len())).weak());
         }
@@ -165,6 +192,16 @@ fn panel(ui: &mut Ui, doc: &mut Document, presets: Option<&mut ScalePresets>) ->
     let grouped = st.by_group && !groups.is_empty();
     let multi = selection(ui.ctx(), doc);
     let mut actions: Vec<(u64, RowAction)> = Vec::new();
+    // Raccourcis de la liste (Ctrl+A, Ctrl+D), où que soit le pointeur.
+    if keys_free(ui.ctx()) {
+        let hit = |k: Key| ui.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, k)));
+        if hit(Key::A) && !doc.measurements.is_empty() {
+            actions.push((0, RowAction::SelectAll));
+        }
+        if hit(Key::D) && doc.selected.is_some() {
+            actions.push((0, RowAction::Duplicate));
+        }
+    }
     if multi.len() > 1 {
         multi_bar(ui, doc, &multi, &groups, &mut actions);
     }
@@ -207,9 +244,9 @@ fn panel(ui: &mut Ui, doc: &mut Document, presets: Option<&mut ScalePresets>) ->
     if st.renaming.as_ref().is_some_and(|(id, ..)| doc.get(*id).is_none()) {
         st.renaming = None;
     }
-    let kept = multi.iter().copied().chain(st.anchor).chain(st.renaming.as_ref().map(|r| r.0));
-    let marks = kept.filter_map(|id| doc.get(id)).map(|m| (m.id, m.name.clone(), m.shape.clone())).collect();
-    ui.data_mut(|d| d.insert_temp(multi_id(), Multi { ids: multi, buf: buf_of(doc), marks }));
+    ui.data_mut(|d| d.insert_temp(multi_id(), Multi { ids: multi, doc: doc.uid() }));
+    let published = (ui.ctx().cumulative_pass_nr(), selection(ui.ctx(), doc));
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(SELECTION_KEY), published));
 
     // Zone du bas : statistiques puis boutons ; sa hauteur sert à la frame suivante.
     let top = ui.cursor().top();
@@ -346,6 +383,14 @@ fn measurement_row(ui: &mut Ui, doc: &Document, id: u64, st: &ListState, ctx: &R
     if row.clicked() {
         actions.push((id, RowAction::Select(ui.input(|i| i.modifiers))));
     }
+    row.context_menu(|ui| {
+        if ui.button(tr!("item.duplicate")).clicked() {
+            actions.push((id, RowAction::Duplicate));
+        }
+        if ui.button(tr!("panel.select_all")).clicked() {
+            actions.push((id, RowAction::SelectAll));
+        }
+    });
     if row.double_clicked() && ui.input(|i| i.modifiers.is_none()) {
         actions.push((id, RowAction::StartRename));
     }
@@ -378,17 +423,25 @@ fn row_content(
     };
     ui.spacing_mut().item_spacing.x = 6.0;
 
-    // Pastille de couleur → choix dans la palette.
+    // Pastille de couleur → palette, ou couleur libre au sélecteur.
     let swatch = color_swatch(ui, rgb(m.color), m.visible).on_hover_text(tr!("item.color_tip"));
-    Popup::menu(&swatch).show(|ui| {
+    Popup::menu(&swatch).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             for (i, c) in PALETTE.into_iter().enumerate() {
                 if color_choice(ui, rgb(c), c == m.color, i).clicked() {
                     actions.push((id, RowAction::SetColor(c)));
+                    ui.close();
                 }
             }
         });
+        let (picked, held) = free_color(ui, m.color);
+        if held {
+            actions.push((id, RowAction::ColorHeld));
+        }
+        if let Some(c) = picked {
+            actions.push((id, RowAction::FreeColor(c)));
+        }
     });
 
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -499,6 +552,7 @@ fn values_box(
 /// Applique les actions de la frame ; renvoie la nouvelle sélection multiple.
 fn apply_actions(ctx: &egui::Context, doc: &mut Document, st: &mut ListState, order: &[u64], actions: Vec<(u64, RowAction)>) -> Vec<u64> {
     let mut multi = selection(ctx, doc);
+    let mut held = false;
     for (id, action) in actions {
         match action {
             RowAction::Select(mods) => {
@@ -527,6 +581,29 @@ fn apply_actions(ctx: &egui::Context, doc: &mut Document, st: &mut ListState, or
             }
             RowAction::MultiColor(c) => {
                 doc.set_color(&multi, c);
+            }
+            RowAction::FreeColor(c) => free_color_apply(doc, st, &[id], c),
+            RowAction::MultiFreeColor(c) => free_color_apply(doc, st, &multi, c),
+            RowAction::ColorHeld => held = true,
+            RowAction::Duplicate => {
+                // Ligne visée hors de la sélection (menu contextuel) : elle seule.
+                let targets = if id == 0 || multi.contains(&id) || doc.selected == Some(id) { multi.clone() } else { vec![id] };
+                let (dx, dy) = ctx.data(|d| d.get_temp(egui::Id::unique(DUPLICATE_OFFSET_KEY))).unwrap_or(DUPLICATE_FALLBACK);
+                let copies = doc.duplicate(&targets, dx, dy);
+                if !copies.is_empty() {
+                    st.anchor = copies.first().copied();
+                    st.renaming = None;
+                    multi = copies;
+                }
+            }
+            RowAction::SelectAll => {
+                if let Some(first) = order.first() {
+                    multi = order.to_vec();
+                    st.anchor = Some(*first);
+                    if doc.selected.is_none_or(|s| !multi.contains(&s)) {
+                        doc.selected = Some(*first);
+                    }
+                }
             }
             RowAction::MultiVisible(v) => {
                 doc.set_visible(&multi, v);
@@ -585,7 +662,126 @@ fn apply_actions(ctx: &egui::Context, doc: &mut Document, st: &mut ListState, or
             }
         }
     }
+    // Sélecteur relâché ou fermé : le réglage suivant est un nouveau pas.
+    if !held {
+        st.color_burst = None;
+    }
     multi
+}
+
+/// Sélecteur de couleur libre (sous la palette) : carré saturation ×
+/// luminosité, barre de teinte et valeurs rouge, vert, bleu. Renvoie la
+/// couleur si l'utilisateur vient de la changer, et si le sélecteur est
+/// tenu (bouton enfoncé dessus) à cette frame. (Les sélecteurs d'egui
+/// affichent un bouton « 📋 » dont le glyphe manque aux polices de
+/// l'application.)
+fn free_color(ui: &mut Ui, current: [u8; 3]) -> (Option<[u8; 3]>, bool) {
+    use egui::ecolor::Hsva;
+    const W: f32 = 168.0;
+    const H: f32 = 120.0;
+    const N: usize = 12;
+    ui.separator();
+    ui.label(RichText::new(tr!("item.color_free")).weak());
+    // La teinte d'un gris ne se déduit pas de sa couleur : on garde celle du
+    // dernier réglage tant que la couleur n'a pas changé ailleurs.
+    let id = ui.scope_id().with("meteroscope_couleur_libre");
+    let kept: Option<([u8; 3], Hsva)> = ui.data(|d| d.get_temp(id));
+    let mut hsv = kept.filter(|(c, _)| *c == current).map_or_else(|| Hsva::from_srgb(current), |(_, h)| h);
+    let before = hsv;
+    let color = |h: f32, s: f32, v: f32| Color32::from(Hsva::new(h, s, v, 1.0));
+
+    // Carré : saturation de gauche à droite, luminosité de bas en haut.
+    let (rect, resp) = ui.allocate_exact_size(vec2(W, H), Sense::click_and_drag());
+    let mut mesh = egui::Mesh::default();
+    for j in 0..=N {
+        for i in 0..=N {
+            let (s, v) = (i as f32 / N as f32, 1.0 - j as f32 / N as f32);
+            let pos = rect.min + vec2(s * W, (1.0 - v) * H);
+            mesh.colored_vertex(pos, color(hsv.h, s, v));
+        }
+    }
+    let row = (N + 1) as u32;
+    for j in 0..N as u32 {
+        for i in 0..N as u32 {
+            let k = j * row + i;
+            mesh.add_triangle(k, k + 1, k + row);
+            mesh.add_triangle(k + 1, k + row + 1, k + row);
+        }
+    }
+    ui.painter().add(mesh);
+    let mut held = resp.is_pointer_button_down_on();
+    if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on() || resp.clicked()) {
+        hsv.s = ((p.x - rect.left()) / W).clamp(0.0, 1.0);
+        hsv.v = (1.0 - (p.y - rect.top()) / H).clamp(0.0, 1.0);
+    }
+    let mark = rect.min + vec2(hsv.s * W, (1.0 - hsv.v) * H);
+    let ring = if hsv.v > 0.5 { Color32::BLACK } else { Color32::WHITE };
+    ui.painter().circle_stroke(mark, 5.0, Stroke::new(1.5, ring));
+
+    // Barre de teinte.
+    let (bar, resp) = ui.allocate_exact_size(vec2(W, 14.0), Sense::click_and_drag());
+    let mut mesh = egui::Mesh::default();
+    let steps = 36;
+    for i in 0..=steps {
+        let h = i as f32 / steps as f32;
+        let x = bar.left() + h * W;
+        mesh.colored_vertex(egui::pos2(x, bar.top()), color(h, 1.0, 1.0));
+        mesh.colored_vertex(egui::pos2(x, bar.bottom()), color(h, 1.0, 1.0));
+    }
+    for i in 0..steps as u32 {
+        let k = 2 * i;
+        mesh.add_triangle(k, k + 1, k + 2);
+        mesh.add_triangle(k + 1, k + 3, k + 2);
+    }
+    ui.painter().add(mesh);
+    held |= resp.is_pointer_button_down_on();
+    if let Some(p) = resp.interact_pointer_pos().filter(|_| resp.is_pointer_button_down_on() || resp.clicked()) {
+        hsv.h = ((p.x - bar.left()) / W).clamp(0.0, 1.0);
+    }
+    let x = bar.left() + hsv.h * W;
+    ui.painter().vline(x, bar.y_range(), Stroke::new(2.0, ui.visuals().strong_text_color()));
+
+    // Valeurs exactes.
+    let mut rgb_now = if hsv == before { current } else { hsv.to_srgb() };
+    let typed = ui
+        .horizontal(|ui| {
+            let mut changed = false;
+            for (c, name) in rgb_now.iter_mut().zip(["R", "G", "B"]) {
+                let label = ui.label(RichText::new(name).weak());
+                let r = ui.add(egui::DragValue::new(c).range(0..=255).speed(1.0)).labelled_by(label.id);
+                changed |= r.changed();
+                held |= r.is_pointer_button_down_on();
+            }
+            changed
+        })
+        .inner;
+    if typed {
+        hsv = Hsva::from_srgb(rgb_now);
+    }
+    ui.data_mut(|d| d.insert_temp(id, (rgb_now, hsv)));
+    ((rgb_now != current).then_some(rgb_now), held)
+}
+
+/// Applique une couleur libre à `ids`. Les changements successifs du
+/// sélecteur sur les mêmes mesures, sans autre modification entre-temps,
+/// ne font qu'un pas d'annulation.
+fn free_color_apply(doc: &mut Document, st: &mut ListState, ids: &[u64], c: [u8; 3]) {
+    let same = st.color_burst.as_ref().is_some_and(|b| b.ids == ids && b.doc == doc.uid() && b.revision == doc.revision());
+    if same {
+        if !ids.iter().any(|id| doc.get(*id).is_some_and(|m| m.color != c)) {
+            return;
+        }
+        // Prolonge le pas d'annulation, mais reste une modification.
+        doc.touch();
+        for id in ids {
+            if let Some(m) = doc.get_mut(*id) {
+                m.color = c;
+            }
+        }
+    } else if !doc.set_color(ids, c) {
+        return;
+    }
+    st.color_burst = Some(ColorBurst { ids: ids.to_vec(), doc: doc.uid(), revision: doc.revision() });
 }
 
 /// Nouvelle sélection multiple après un clic sur `id` : seul (clic simple),
@@ -669,7 +865,7 @@ fn multi_bar(ui: &mut Ui, doc: &Document, multi: &[u64], groups: &[String], acti
                     actions.push((0, RowAction::MultiGroup(g)));
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for (i, c) in PALETTE.into_iter().enumerate() {
                     let all = multi.iter().all(|id| doc.get(*id).is_some_and(|m| m.color == c));
@@ -677,12 +873,26 @@ fn multi_bar(ui: &mut Ui, doc: &Document, multi: &[u64], groups: &[String], acti
                         actions.push((0, RowAction::MultiColor(c)));
                     }
                 }
+                let free = free_color_button(ui).on_hover_text(tr!("item.color_free"));
+                Popup::menu(&free).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    let current = doc.get(multi[0]).map_or(PALETTE[0], |m| m.color);
+                    let (picked, held) = free_color(ui, current);
+                    if held {
+                        actions.push((0, RowAction::ColorHeld));
+                    }
+                    if let Some(c) = picked {
+                        actions.push((0, RowAction::MultiFreeColor(c)));
+                    }
+                });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let any_visible = multi.iter().any(|id| doc.get(*id).is_some_and(|m| m.visible));
                 let label = if any_visible { tr!("multi.hide") } else { tr!("multi.show") };
                 if ui.button(label).clicked() {
                     actions.push((0, RowAction::MultiVisible(!any_visible)));
+                }
+                if ui.button(tr!("multi.duplicate")).on_hover_text(tr!("multi.duplicate_tip")).clicked() {
+                    actions.push((0, RowAction::Duplicate));
                 }
                 let del = Button::new(RichText::new(tr!("multi.delete")).color(visuals.error_fg_color));
                 if ui.add(del).on_hover_text(tr!("multi.delete_tip")).clicked() {
@@ -705,6 +915,22 @@ fn color_swatch(ui: &mut Ui, color: Color32, filled: bool) -> egui::Response {
     } else {
         // Mesure masquée : simple anneau.
         painter.circle_stroke(rect.center(), r - 1.0, Stroke::new(2.0, color));
+    }
+    resp
+}
+
+/// Bouton rond, cerclé des teintes, qui ouvre le sélecteur de couleur libre.
+fn free_color_button(ui: &mut Ui) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr!("item.color_free")));
+    let (c, r) = (rect.center(), if resp.hovered() { 9.0 } else { 8.0 });
+    let n = 12;
+    for k in 0..n {
+        let a0 = k as f32 / n as f32 * std::f32::consts::TAU;
+        let a1 = (k + 1) as f32 / n as f32 * std::f32::consts::TAU;
+        let hue = Color32::from(egui::ecolor::Hsva::new(k as f32 / n as f32, 0.9, 1.0, 1.0));
+        let p = |a: f32| c + r * vec2(a.cos(), a.sin());
+        ui.painter().line_segment([p(a0), p(a1)], Stroke::new(4.0, hue));
     }
     resp
 }
@@ -837,4 +1063,47 @@ fn actions_bar(ui: &mut Ui, doc: &mut Document, out: &mut PanelOutput) {
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meteroscope_core::Pt;
+
+    fn line() -> Shape {
+        Shape::Length { a: Pt::new(0.0, 0.0), b: Pt::new(10.0, 0.0) }
+    }
+
+    /// Réglage continu sur la mesure 1 d'une image, puis sur la mesure 1
+    /// d'une autre image arrivée à la même révision : la seconde a son
+    /// propre pas d'annulation et devient modifiée.
+    #[test]
+    fn couleur_libre_un_pas_par_document() {
+        meteroscope_i18n::set_language("fr");
+        let mut st = ListState::default();
+        let mut a = Document::new();
+        let id = a.add(line());
+        free_color_apply(&mut a, &mut st, &[id], [1, 2, 3]);
+        free_color_apply(&mut a, &mut st, &[id], [4, 5, 6]);
+        let mut steps = 0;
+        let mut copy = a.clone();
+        while copy.undo() {
+            steps += 1;
+        }
+        assert_eq!(steps, 2, "ajout + un seul pas pour le réglage");
+
+        let mut b = Document::new();
+        assert_eq!(b.add(line()), id);
+        b.checkpoint(); // un glisser, p. ex.
+        while b.revision() < a.revision() {
+            b.touch();
+        }
+        assert_eq!(b.revision(), a.revision());
+        let (rev, color) = (b.revision(), b.get(id).unwrap().color);
+        free_color_apply(&mut b, &mut st, &[id], [7, 8, 9]);
+        assert!(b.revision() > rev);
+        assert!(b.undo());
+        assert_eq!(b.get(id).unwrap().color, color, "Ctrl+Z ne défait que la couleur");
+        assert!(b.can_undo(), "le glisser reste annulable à part");
+    }
 }

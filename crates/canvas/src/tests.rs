@@ -567,3 +567,206 @@ fn rotation_d_une_ellipse_sans_aimantation() {
     assert!((0..3).all(|i| crate::handle_snaps(&doc, e, i)));
     assert!((0..4).all(|i| crate::handle_snaps(&doc, r, i)));
 }
+
+/// Flèche pressée (avec `modifiers`), répétée `repeat` fois de plus comme
+/// quand on la maintient, sur une seule frame.
+fn arrow(h: &mut Harness<'_, St>, key: Key, modifiers: Modifiers, repeat: usize) {
+    for r in 0..=repeat {
+        h.event(Event::Key { key, physical_key: None, pressed: true, repeat: r > 0, modifiers });
+    }
+    h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+    h.step();
+}
+
+#[test]
+fn fleches_deplacent_la_selection_en_un_pas() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let id = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 20.), b: Pt::new(60., 20.) });
+    let autre = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 60.), b: Pt::new(60., 60.) });
+    h.state_mut().doc.selected = Some(id);
+    h.step();
+    let undo_avant = h.state().doc.clone();
+    // Rafale : +1, +1 et deux répétitions, Maj ×10 vers le bas, −1.
+    arrow(&mut h, Key::ArrowRight, Modifiers::NONE, 0);
+    arrow(&mut h, Key::ArrowRight, Modifiers::NONE, 2);
+    arrow(&mut h, Key::ArrowDown, Modifiers::SHIFT, 0);
+    arrow(&mut h, Key::ArrowLeft, Modifiers::NONE, 0);
+    let Shape::Length { a, b } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(23., 30.)) && near(b, Pt::new(63., 30.)), "{a:?} {b:?}");
+    assert_eq!(h.state().doc.get(autre).unwrap().shape, undo_avant.get(autre).unwrap().shape);
+    // Ctrl + flèche ne déplace rien.
+    arrow(&mut h, Key::ArrowRight, Modifiers::CTRL, 0);
+    assert_eq!(h.state().doc.get(id).unwrap().shape, Shape::Length { a: Pt::new(23., 30.), b: Pt::new(63., 30.) });
+    // Toute la rafale s'annule d'un coup, et se rétablit.
+    assert!(h.state_mut().doc.undo());
+    assert_eq!(h.state().doc.measurements, undo_avant.measurements);
+    assert!(h.state_mut().doc.redo());
+    let Shape::Length { a, .. } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(23., 30.)));
+    // Après une pause, un nouvel appui ouvre un nouveau pas d'annulation.
+    for _ in 0..70 {
+        h.step();
+    }
+    arrow(&mut h, Key::ArrowUp, Modifiers::NONE, 0);
+    assert!(h.state_mut().doc.undo());
+    let Shape::Length { a, .. } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(23., 30.)), "{a:?}");
+    // Sans sélection, les flèches ne font rien (rien à annuler de plus).
+    h.state_mut().doc.selected = None;
+    let rev = h.state().doc.revision();
+    arrow(&mut h, Key::ArrowUp, Modifiers::NONE, 0);
+    assert_eq!(h.state().doc.revision(), rev);
+}
+
+#[test]
+fn fleches_deplacent_la_poignee_active() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let id = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 20.), b: Pt::new(60., 20.) });
+    h.step();
+    // Clic (sans glisser) sur l'extrémité b : elle devient la poignée active.
+    click(&mut h, 60.0, 20.0);
+    assert_eq!(h.state().canvas.active_handle, Some((id, 1)));
+    assert!(h.state().canvas.hint().contains("poignée"), "{}", h.state().canvas.hint());
+    arrow(&mut h, Key::ArrowUp, Modifiers::SHIFT, 1);
+    let Shape::Length { a, b } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(20., 20.)) && near(b, Pt::new(60., 0.)), "{a:?} {b:?}");
+    // Un seul point d'annulation pour l'appui et sa répétition.
+    assert!(h.state_mut().doc.undo());
+    let Shape::Length { b, .. } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(b, Pt::new(60., 20.)));
+    // Clic sur le trait : plus de poignée active, la mesure entière bouge.
+    click(&mut h, 40.0, 20.0);
+    assert_eq!(h.state().canvas.active_handle, None);
+    arrow(&mut h, Key::ArrowLeft, Modifiers::NONE, 0);
+    let Shape::Length { a, b } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(19., 20.)) && near(b, Pt::new(59., 20.)), "{a:?} {b:?}");
+    // Changer d'outil oublie la poignée ; les flèches n'agissent qu'en Sélection.
+    click(&mut h, 59.0, 20.0);
+    assert!(h.state().canvas.active_handle.is_some());
+    h.state_mut().canvas.set_tool(Tool::Draw(ShapeKind::Length));
+    let before = h.state().doc.get(id).unwrap().shape.clone();
+    arrow(&mut h, Key::ArrowLeft, Modifiers::NONE, 0);
+    assert_eq!(h.state().doc.get(id).unwrap().shape, before);
+    assert_eq!(h.state().canvas.active_handle, None);
+}
+
+#[test]
+fn decalage_de_copie_publie_en_pixels_image() {
+    meteroscope_i18n::set_language("fr");
+    let h = harness();
+    let d: (f64, f64) = h.ctx.data(|m| m.get_temp(egui::Id::unique(crate::DUPLICATE_OFFSET_KEY))).unwrap();
+    let z = h.state().canvas.zoom() as f64;
+    let want = crate::DUPLICATE_SCREEN_OFFSET as f64 / z;
+    assert!((d.0 - want).abs() < 1e-3 && (d.1 - want).abs() < 1e-3, "{d:?} {want}");
+}
+
+#[test]
+fn poignee_active_oubliee_dans_un_autre_document() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let line = Shape::Length { a: Pt::new(20., 20.), b: Pt::new(60., 20.) };
+    let id = h.state_mut().doc.add(line.clone());
+    h.step();
+    click(&mut h, 60.0, 20.0);
+    assert_eq!(h.state().canvas.active_handle, Some((id, 1)));
+    // Autre image de la série : même id, même sélection, autre document.
+    let mut other = Document::new();
+    assert_eq!(other.add(line.clone()), id);
+    std::mem::swap(&mut h.state_mut().doc, &mut other);
+    h.step();
+    arrow(&mut h, Key::ArrowDown, Modifiers::NONE, 0);
+    // La mesure entière descend, pas la poignée choisie dans l'autre image.
+    let Shape::Length { a, b } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(20., 21.)) && near(b, Pt::new(60., 21.)), "{a:?} {b:?}");
+    assert_eq!(other.get(id).unwrap().shape, line);
+}
+
+#[test]
+fn rafale_marque_le_document_modifie() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let id = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 20.), b: Pt::new(60., 20.) });
+    h.step();
+    let undo = |d: &Document| {
+        let mut d = d.clone();
+        std::iter::from_fn(|| d.undo().then_some(())).count()
+    };
+    let steps = undo(&h.state().doc);
+    arrow(&mut h, Key::ArrowRight, Modifiers::NONE, 0);
+    // Enregistrement au milieu de la rafale : on retient la révision.
+    let saved = h.state().doc.revision();
+    arrow(&mut h, Key::ArrowRight, Modifiers::NONE, 0);
+    assert!(h.state().doc.revision() > saved, "la suite de la rafale est une modification");
+    assert_eq!(undo(&h.state().doc), steps + 1, "toujours un seul pas d'annulation");
+    let Shape::Length { a, .. } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(22., 20.)));
+}
+
+#[test]
+fn poignee_active_gardee_apres_annuler() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let id = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 20.), b: Pt::new(60., 20.) });
+    h.step();
+    click(&mut h, 60.0, 20.0);
+    arrow(&mut h, Key::ArrowDown, Modifiers::NONE, 0);
+    assert!(h.state_mut().doc.undo() && h.state_mut().doc.redo());
+    h.step();
+    assert_eq!(h.state().canvas.active_handle, Some((id, 1)));
+    for _ in 0..70 {
+        h.step();
+    }
+    arrow(&mut h, Key::ArrowDown, Modifiers::NONE, 0);
+    let Shape::Length { a, b } = h.state().doc.get(id).unwrap().shape else { panic!() };
+    assert!(near(a, Pt::new(20., 20.)) && near(b, Pt::new(60., 22.)), "{a:?} {b:?}");
+}
+
+#[test]
+fn poignee_qui_ne_bouge_pas_ne_pose_pas_de_pas() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let id = h.state_mut().doc.add(Shape::Rect { a: Pt::new(40., 30.), b: Pt::new(120., 70.), angle: 0.0 });
+    h.step();
+    // Poignée de rotation, au-dessus du rectangle droit.
+    let xf = h.state().canvas.xf();
+    let shape = h.state().doc.get(id).unwrap().shape.clone();
+    let rot = crate::edit::handles(&shape, xf.img_len(crate::ROTATE_GAP))[crate::edit::ROTATE_HANDLE];
+    click(&mut h, rot.x, rot.y);
+    assert_eq!(h.state().canvas.active_handle, Some((id, crate::edit::ROTATE_HANDLE)));
+    let rev = h.state().doc.revision();
+    arrow(&mut h, Key::ArrowUp, Modifiers::NONE, 0);
+    assert_eq!(h.state().doc.get(id).unwrap().shape, shape);
+    assert_eq!(h.state().doc.revision(), rev, "ni pas d'annulation ni modification");
+    // ← fait tourner.
+    arrow(&mut h, Key::ArrowLeft, Modifiers::NONE, 0);
+    assert_ne!(h.state().doc.get(id).unwrap().shape, shape);
+}
+
+#[test]
+fn selection_multiple_oublie_la_poignee_active() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    let id = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 20.), b: Pt::new(60., 20.) });
+    let autre = h.state_mut().doc.add(Shape::Length { a: Pt::new(20., 60.), b: Pt::new(60., 60.) });
+    h.state_mut().doc.selected = Some(id);
+    h.step();
+    click(&mut h, 60.0, 20.0);
+    assert!(h.state().canvas.active_handle.is_some());
+    // Ce que publie la liste après Ctrl+A (hors d'une passe, le compteur
+    // vaut déjà le numéro de la suivante).
+    let publish = |h: &mut Harness<'_, St>| {
+        let pass = h.ctx.cumulative_pass_nr();
+        h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique(crate::SELECTION_KEY), (pass, vec![id, autre])));
+    };
+    publish(&mut h);
+    h.step();
+    assert_eq!(h.state().canvas.active_handle, None);
+    publish(&mut h);
+    arrow(&mut h, Key::ArrowRight, Modifiers::NONE, 0);
+    for m in [id, autre] {
+        let Shape::Length { a, b } = h.state().doc.get(m).unwrap().shape else { panic!() };
+        assert!(near(b, Pt::new(a.x + 40.0, a.y)) && (a.x - 21.0).abs() < 1e-9, "{a:?} {b:?}");
+    }
+}
