@@ -3,7 +3,7 @@
 //! vue, échangés avec ceux de l'image à l'entrée et à la sortie du mode.
 
 use super::{MeterOscopeApp, Mode};
-use egui::{Key, Ui};
+use egui::Ui;
 use image::RgbaImage;
 use meteroscope_core::{Pt, ShapeKind, Tool};
 use meteroscope_core::rescale::Rescale;
@@ -126,7 +126,7 @@ impl MeterOscopeApp {
         let enter = !ctx.egui_wants_keyboard_input()
             && !self.dialog_open()
             && !self.canvas.is_drawing()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, crate::shortcuts::key_of(crate::shortcuts::Action::Capture)));
         if (capture || enter)
             && let Some(img) = self.camera.snapshot()
         {

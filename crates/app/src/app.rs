@@ -811,7 +811,7 @@ impl MeterOscopeApp {
                 }
             }
             // Exécutés ailleurs (voir `Binding::elsewhere`).
-            Action::Paste | Action::PreviousImage | Action::NextImage => {}
+            Action::Paste | Action::PreviousImage | Action::NextImage | Action::Capture => {}
         }
     }
 
@@ -1137,7 +1137,9 @@ impl eframe::App for MeterOscopeApp {
             if self.profiles.selected(&self.doc).is_some() {
                 let export = egui::Panel::bottom("profile").resizable(true).default_size(210.0).show(ui, |ui| self.profiles.panel(ui, &mut self.doc));
                 // Les derniers réglages choisis servent aux profils suivants, d'un lancement à l'autre.
-                self.settings.set_profile(self.profiles.defaults());
+                // (écrits une fois le curseur relâché, pas à chaque image du glissement).
+                let released = !ctx.input(|i| i.pointer.any_down());
+                self.settings.set_profile(self.profiles.defaults(), released);
                 if export.inner {
                     self.export_profile();
                 }

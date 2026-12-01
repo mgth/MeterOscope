@@ -7,7 +7,7 @@
 //! ordre de préférence : liste de fichiers, image, texte contenant un chemin.
 //! La conversion des données reçues est faite par des fonctions pures.
 
-use egui::{Event, Key};
+use egui::Event;
 use image::RgbaImage;
 use meteroscope_io as io;
 use std::cell::RefCell;
@@ -49,7 +49,7 @@ pub fn paste_requested(ctx: &egui::Context, enabled: bool) -> Option<Fallback> {
             }
             // Presse-papiers vide : egui n'a émis aucun `Paste`, seul le
             // relâchement de V arrive encore.
-            Event::Key { key: Key::V, pressed: false, modifiers, .. } => {
+            Event::Key { key, pressed: false, modifiers, .. } if key == crate::shortcuts::key_of(crate::shortcuts::Action::Paste) => {
                 if !seen && modifiers.command_only() {
                     request = Some(Fallback::default());
                 }

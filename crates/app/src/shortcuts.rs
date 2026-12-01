@@ -30,6 +30,7 @@ pub enum Action {
     Delete,
     PreviousImage,
     NextImage,
+    Capture,
 }
 
 impl Action {
@@ -51,6 +52,7 @@ impl Action {
             Action::Delete => tr!("shortcut.delete"),
             Action::PreviousImage => tr!("shortcut.previous_image"),
             Action::NextImage => tr!("shortcut.next_image"),
+            Action::Capture => tr!("shortcut.capture"),
         }
     }
 }
@@ -61,9 +63,10 @@ pub struct Binding {
     pub keys: &'static [KeyboardShortcut],
     /// Touche simple : sans effet pendant la saisie d'un texte.
     pub plain: bool,
-    /// Exécuté ailleurs que par `MeterOscopeApp::shortcuts` (collage : lecture
-    /// du presse-papiers ; changement d'image : la série). Un test vérifie
-    /// que ces touches agissent bien.
+    /// Exécuté ailleurs que par `MeterOscopeApp::shortcuts` : le collage
+    /// (`clipboard`) et la capture caméra (`app/live`) lisent leur touche ici
+    /// par [`key_of`] ; le changement d'image est dans la série, qu'un test
+    /// confronte à cette table.
     pub elsewhere: bool,
 }
 
@@ -101,7 +104,13 @@ pub const BINDINGS: &[Binding] = &[
     plain(Action::Delete, &[key(NONE, Key::Delete), key(NONE, Key::Backspace)]),
     elsewhere(plain(Action::PreviousImage, &[key(NONE, Key::PageUp)])),
     elsewhere(plain(Action::NextImage, &[key(NONE, Key::PageDown)])),
+    elsewhere(plain(Action::Capture, &[key(NONE, Key::Enter)])),
 ];
+
+/// Touche (la première) d'une action : pour le code qui l'exécute ailleurs.
+pub fn key_of(action: Action) -> Key {
+    BINDINGS.iter().find(|b| b.action == action).and_then(|b| b.keys.first()).map_or(Key::Escape, |k| k.logical_key)
+}
 
 #[cfg(test)]
 mod tests {

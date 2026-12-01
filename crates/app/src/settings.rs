@@ -10,10 +10,11 @@
 //! ils s'enregistrent : ceux que construisent les tests (`Settings::default`)
 //! n'en ont pas et n'écrivent donc jamais chez l'utilisateur.
 //!
-//! Jusqu'à la version 1.2.0, six fichiers voisins tenaient une partie de ces
-//! réglages (`language`, `rotation_filter`, `scale_presets.json`,
-//! `tool_groups.json`, `reticle`, `camera`) : ils sont repris au premier
-//! lancement puis supprimés ([`Settings::load_dir`]).
+//! Avant ce module, chaque réglage avait son fichier : `language` et `camera`
+//! depuis la version 1.1.0 publiée, `rotation_filter`, `scale_presets.json`,
+//! `tool_groups.json` et `reticle` seulement dans des versions de
+//! développement de la 1.2.0. Tous sont repris au premier lancement puis
+//! supprimés ([`Settings::load_dir`]).
 
 use egui::{ComboBox, Ui};
 use meteroscope_canvas::{DEFAULT_LINE_WIDTH, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
@@ -64,6 +65,9 @@ pub struct Settings {
     /// Fichier où ces réglages s'enregistrent (`None` : nulle part).
     #[serde(skip)]
     file: Option<PathBuf>,
+    /// Un réglage a changé sans être encore écrit (geste en cours).
+    #[serde(skip)]
+    pending: bool,
 }
 
 /// Valeur enregistrée pour « sans filtre » (rotation par la carte graphique).
@@ -213,11 +217,18 @@ impl Settings {
         self.profile.clone().unwrap_or_default()
     }
 
-    pub fn set_profile(&mut self, params: &ProfileParams) {
+    /// Retient les réglages du profil. `commit` : faux pendant le glissement
+    /// d'un curseur, où la valeur change à chaque image ; le fichier n'est
+    /// écrit qu'une fois le geste terminé.
+    pub fn set_profile(&mut self, params: &ProfileParams, commit: bool) {
         // Le choix manuel des bords est propre à une mesure.
         let params = ProfileParams { pick: None, ..params.clone() };
         if params != self.profile() {
-            self.set(|s| &mut s.profile, Some(params));
+            self.profile = Some(params);
+            self.pending = true;
+        }
+        if commit && std::mem::take(&mut self.pending) {
+            self.save();
         }
     }
 
@@ -543,7 +554,7 @@ mod tests {
         s.set_reticle(Reticle::Grid);
         s.set_group_tools(&groups);
         s.set_scale_presets(&presets);
-        s.set_profile(&ProfileParams { band: 9.0, linear: false, pick: Some([1.0, 2.0]), ..Default::default() });
+        s.set_profile(&ProfileParams { band: 9.0, linear: false, pick: Some([1.0, 2.0]), ..Default::default() }, true);
         s.save_to(&file).unwrap();
         let back = Settings::load_from(&file);
         assert_eq!(back, at(&file, s));
@@ -627,6 +638,27 @@ mod tests {
         let again = Settings::load_dir(&dir);
         assert_eq!((again.language.as_deref(), again.reticle()), (Some("ja"), Reticle::Circles));
         assert!(!dir.join("language").exists() && !dir.join("reticle").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Pendant le glissement d'un curseur du profil, la valeur suit mais le
+    /// fichier n'est écrit qu'au relâchement.
+    #[test]
+    fn profil_ecrit_au_relachement() {
+        let dir = scratch("settings-profil");
+        let file = dir.join("settings.json");
+        let mut s = Settings::load_from(&file);
+        for band in [4.0, 5.0, 6.0] {
+            s.set_profile(&ProfileParams { band, ..Default::default() }, false);
+            assert_eq!(s.profile().band, band);
+        }
+        assert!(!file.exists(), "rien d'écrit pendant le geste");
+        s.set_profile(&ProfileParams { band: 6.0, ..Default::default() }, true);
+        assert_eq!(Settings::load_from(&file).profile().band, 6.0);
+        // Sans changement, pas de réécriture.
+        std::fs::remove_file(&file).unwrap();
+        s.set_profile(&ProfileParams { band: 6.0, ..Default::default() }, true);
+        assert!(!file.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

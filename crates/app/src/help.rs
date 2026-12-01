@@ -1,8 +1,14 @@
 //! Aide : fenêtre des raccourcis clavier (F1) et fenêtre « À propos ».
 //!
-//! La liste des raccourcis n'est écrite nulle part : elle est lue dans la
-//! table de la coquille (`shortcuts::BINDINGS`) et dans les raccourcis
-//! d'outils de la palette, ceux-là mêmes qui sont exécutés.
+//! Les raccourcis de la coquille sont lus dans sa table
+//! (`shortcuts::BINDINGS`) et ceux des outils dans la palette : ce sont les
+//! listes mêmes qui sont exécutées, l'aide ne peut pas s'en écarter.
+//!
+//! Seule exception, la section « Dans l'image » : ces touches (terminer un
+//! tracé, contraindre, déplacer la vue) sont lues à l'intérieur de la vue
+//! image (`meteroscope_canvas`), qui n'en publie pas la liste. Elles sont
+//! donc recopiées ici à la main, dans [`canvas_rows`], à tenir en accord
+//! avec `Canvas::show`.
 
 use crate::shortcuts::BINDINGS;
 use egui::{Key, RichText, Ui};
@@ -34,15 +40,24 @@ pub fn sections(ctx: &egui::Context) -> Vec<Section> {
         .map(|b| (b.keys.iter().map(|k| ctx.format_shortcut(k)).collect::<Vec<_>>().join("  ·  "), b.action.label().to_owned()))
         .collect();
     let tools = TOOLS.iter().filter_map(|t| Some((tool_shortcut(*t)?.name().to_owned(), tool_name(*t).to_owned()))).collect();
-    // Touches lues par la vue image pendant un tracé (`meteroscope_canvas`).
-    let drawing = vec![
-        (Key::Enter.name().to_owned(), tr!("help.draw_finish").to_owned()),
-        (Key::Backspace.name().to_owned(), tr!("help.draw_back").to_owned()),
-    ];
+    let drawing = canvas_rows();
     vec![
         Section { title: tr!("help.general"), rows: general },
         Section { title: tr!("help.tools"), rows: tools },
         Section { title: tr!("help.drawing"), rows: drawing },
+    ]
+}
+
+/// Touches lues par la vue image (`Canvas::show`) : écrites à la main, voir
+/// le commentaire du module.
+fn canvas_rows() -> Vec<(String, String)> {
+    let names = egui::ModifierNames::NAMES;
+    vec![
+        (Key::Enter.name().to_owned(), tr!("help.draw_finish").to_owned()),
+        (Key::Backspace.name().to_owned(), tr!("help.draw_back").to_owned()),
+        (names.shift.to_owned(), tr!("help.draw_constrain").to_owned()),
+        (names.alt.to_owned(), tr!("help.draw_free").to_owned()),
+        (Key::Space.name().to_owned(), tr!("help.draw_pan").to_owned()),
     ]
 }
 
@@ -139,6 +154,9 @@ mod tests {
         meteroscope_i18n::set_language("fr");
         let all = sections(&ctx);
         assert!(all[0].rows.iter().any(|(k, l)| k.contains("F1") && l == tr!("shortcut.help")));
+        // La capture caméra (touche lue dans la table par `app/live`) et les touches de la vue image.
+        assert!(all[0].rows.iter().any(|(k, l)| k == "Enter" && l == tr!("shortcut.capture")));
+        assert_eq!(all[2].rows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Enter", "Backspace", "Shift", "Alt", "Space"]);
         assert!(all[1].rows.iter().any(|(k, l)| k == "L" && l == tool_name(meteroscope_core::Tool::Draw(meteroscope_core::ShapeKind::Length))));
     }
 

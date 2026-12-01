@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 /// Délai entre deux sauvegardes quand le travail change.
 const INTERVAL: Duration = Duration::from_secs(5);
+/// Délai entre deux relectures de la liste des sessions, menu ouvert.
+const LIST_INTERVAL: Duration = Duration::from_secs(1);
 /// Nombre de sessions précédentes proposées dans le menu.
 const MAX_LISTED: usize = 5;
 
@@ -59,9 +61,9 @@ pub(crate) struct WorkMarks {
     kept: HashMap<u64, Kept>,
     /// Travail repris d'une session où il n'était pas enregistré.
     pub(super) unsaved: bool,
-    /// Emplacement où ce travail, remplacé sans être enregistré, est gardé
-    /// tant qu'il n'est plus à l'écran.
-    parked: Option<PathBuf>,
+    /// Ce travail, remplacé sans être enregistré, est gardé de côté sur le
+    /// disque tant qu'il n'est plus à l'écran (emplacement connu du fil d'écriture).
+    parked: Option<session::Parked>,
 }
 
 #[derive(Default)]
@@ -72,12 +74,16 @@ pub(super) struct Autosave {
     /// Dossier de toutes les sessions.
     pub(super) root: Option<PathBuf>,
     /// Empreinte du travail à la dernière sauvegarde demandée.
-    key: Option<String>,
-    checked: Option<Instant>,
+    pub(super) key: Option<String>,
+    pub(super) checked: Option<Instant>,
     /// Compteur des noms d'images de session.
     seq: u64,
-    /// Sessions d'autres emplacements, proposées dans le menu « Ouvrir ».
+    /// La dernière sauvegarde a échoué (déjà signalé) : elle est retentée.
+    pub(super) failing: bool,
+    /// Sessions d'autres emplacements, proposées dans le menu « Ouvrir »,
+    /// et moment où la liste a été relue.
     pub(super) others: Vec<session::Other>,
+    pub(super) listed: Option<Instant>,
 }
 
 impl MeterOscopeApp {
@@ -86,12 +92,11 @@ impl MeterOscopeApp {
     pub(super) fn autosave_start(&mut self, ctx: &egui::Context, root: Option<PathBuf>, restore: bool) {
         let Some(root) = root else { return };
         let Some((slot, saved)) = session::open(&root, restore) else { return };
+        self.autosave.saver = Some(Saver::new(&root, slot));
         self.autosave.root = Some(root);
-        self.autosave.saver = Some(Saver::new(slot));
         self.session_refresh_others();
         if let Some(saved) = saved {
             self.restore_session(ctx, saved);
-            self.info(tr!("msg.session_restored"));
         }
     }
 
@@ -149,14 +154,24 @@ impl MeterOscopeApp {
             .collect();
         let named = self.project_path.as_ref().or(m.entries().first().and_then(|e| e.path.as_ref()));
         let title = named.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        Shot { images, active: m.active(), shared_scale: m.shared_scale(), project: self.project_path.clone(), dirty: self.is_dirty(), title, parked: false }
+        Shot { images, active: m.active(), shared_scale: m.shared_scale(), project: self.project_path.clone(), dirty: self.work_to_keep(), title, parked: false }
+    }
+
+    /// Le travail en cours contient quelque chose qu'aucun fichier de
+    /// l'utilisateur ne contient : des modifications non enregistrées, ou une
+    /// image sans fichier d'origine (collage, capture, image reprise d'une
+    /// session), même sans mesure.
+    pub(super) fn work_to_keep(&self) -> bool {
+        let root = self.autosave.root.as_deref();
+        let homeless = |p: &Option<PathBuf>| p.as_deref().is_none_or(|p| root.is_some_and(|r| p.starts_with(r)));
+        self.is_dirty() || !self.marks.kept.is_empty() || self.series.model.entries().iter().any(|e| homeless(&e.path))
     }
 
     /// Empreinte du travail : une sauvegarde n'est écrite que si elle change.
     fn session_key(&self) -> String {
         let m = &self.series.model;
         let paths: Vec<_> = m.entries().iter().map(|e| (e.id(), e.path.as_deref(), self.marks.kept.get(&e.id()).map(|k| k.name.as_str()))).collect();
-        format!("{}|{}|{}|{:?}|{}|{paths:?}", self.series_revision(), doc_key(self.session_doc()), m.active(), self.project_path, self.is_dirty())
+        format!("{}|{}|{}|{:?}|{}|{paths:?}", self.series_revision(), doc_key(self.session_doc()), m.active(), self.project_path, self.work_to_keep())
     }
 
     /// À chaque image d'interface : relève l'image affichée et, si le
@@ -166,6 +181,7 @@ impl MeterOscopeApp {
         if self.autosave.saver.is_none() {
             return;
         }
+        self.session_events();
         // Un changement suivi d'aucun geste est quand même sauvegardé.
         ctx.request_repaint_after(INTERVAL);
         if self.autosave.checked.is_some_and(|t| t.elapsed() < INTERVAL) {
@@ -179,8 +195,32 @@ impl MeterOscopeApp {
         }
     }
 
+    /// Résultats des écritures : un échec est signalé dans la barre d'état
+    /// (une fois, pas à chaque essai) et la sauvegarde est retentée au
+    /// prochain passage, que le travail ait changé ou non.
+    pub(super) fn session_events(&mut self) {
+        let Some(saver) = &self.autosave.saver else { return };
+        for e in saver.events() {
+            match e {
+                session::Event::Saved => self.autosave.failing = false,
+                session::Event::Failed(detail) => {
+                    self.autosave.key = None;
+                    if !std::mem::replace(&mut self.autosave.failing, true) {
+                        self.error(tr!("msg.session_save_failed", detail = detail));
+                    }
+                }
+            }
+        }
+    }
+
     fn session_send(&mut self) {
-        let Some(dir) = self.autosave.saver.as_ref().map(|s| s.slot().images_dir()) else { return };
+        let Some(dir) = self.autosave.saver.as_ref().and_then(Saver::images_dir) else {
+            // Aucun emplacement pour l'instant : le fil d'écriture en reprend un.
+            if let Some(s) = &self.autosave.saver {
+                s.send(self.session_shot());
+            }
+            return;
+        };
         // Une image pivotée déjà écrite n'a plus à rester en mémoire.
         for k in self.marks.kept.values_mut() {
             if let Ident::Oriented(_, _, px) = &mut k.ident
@@ -196,37 +236,51 @@ impl MeterOscopeApp {
         }
     }
 
+    /// Pour les tests : attend le fil d'écriture, puis relit ses résultats
+    /// et la liste des sessions précédentes.
+    #[cfg(test)]
+    pub(super) fn session_settle(&mut self) {
+        if let Some(s) = &self.autosave.saver {
+            s.sync();
+        }
+        self.session_events();
+        self.session_refresh_others();
+    }
+
+    /// Relit la liste des sessions précédentes.
     fn session_refresh_others(&mut self) {
-        if let (Some(root), Some(saver)) = (&self.autosave.root, &self.autosave.saver) {
-            self.autosave.others = session::others(root, saver.slot());
+        if let Some(root) = &self.autosave.root {
+            self.autosave.others = session::others(root);
             self.autosave.others.truncate(MAX_LISTED);
+            self.autosave.listed = Some(Instant::now());
         }
     }
 
     /// Le travail en cours va quitter l'écran (nouveau travail, projet
-    /// ouvert, annulation) : s'il n'est pas enregistré, il est mis de côté
-    /// sur le disque, où il reste proposé parmi les sessions précédentes
-    /// même si l'application se ferme avant qu'un Ctrl+Z le ramène.
+    /// ouvert, annulation) : s'il contient quelque chose à garder, il est
+    /// mis de côté sur le disque, où il reste proposé parmi les sessions
+    /// précédentes même si l'application se ferme avant qu'un Ctrl+Z le
+    /// ramène. Rien n'est copié ni attendu ici : le fil d'écriture lui laisse
+    /// l'emplacement et en prend un autre pour la suite.
     pub(super) fn session_park(&mut self) {
-        if self.autosave.saver.is_none() || self.series.model.is_empty() || !self.is_dirty() {
+        if self.autosave.saver.is_none() || self.series.model.is_empty() || !self.work_to_keep() {
             return;
         }
-        // Les images de ce travail sont d'abord toutes écrites.
         self.session_observe();
-        self.session_send();
-        let (Some(root), Some(saver)) = (&self.autosave.root, &self.autosave.saver) else { return };
-        saver.sync();
-        self.marks.parked = session::park(root, saver.slot(), self.session_shot());
-        self.session_refresh_others();
+        let shot = self.session_shot();
+        if let Some(saver) = &self.autosave.saver {
+            self.marks.parked = Some(saver.park(shot));
+        }
+        self.autosave.key = None;
     }
 
-    /// Un travail revient à l'écran : il n'a plus à être gardé de côté, la
-    /// sauvegarde ordinaire le reprend (tout de suite).
+    /// Un travail revient à l'écran : son emplacement redevient celui de
+    /// l'instance, et la sauvegarde ordinaire le reprend (tout de suite).
     pub(super) fn session_unpark(&mut self) {
-        if let Some(dir) = self.marks.parked.take() {
-            session::unpark(&dir);
+        if let (Some(parked), Some(saver)) = (self.marks.parked.take(), &self.autosave.saver) {
+            saver.unpark(parked);
             self.autosave.checked = None;
-            self.session_refresh_others();
+            self.autosave.key = None;
         }
     }
 
@@ -241,7 +295,7 @@ impl MeterOscopeApp {
     /// qu'il était : série, image affichée, mesures, échelles, projet
     /// d'origine ; s'il n'était pas enregistré, il reste marqué modifié.
     pub(super) fn restore_session(&mut self, ctx: &egui::Context, saved: Saved) {
-        let Saved { series, project, dirty } = saved;
+        let Saved { series, project, dirty, at } = saved;
         let n = series.images.len();
         if n == 0 {
             return;
@@ -249,8 +303,18 @@ impl MeterOscopeApp {
         // Un projet enregistré et non modifié depuis : le projet lui-même.
         if !dirty && let Some(p) = project.as_deref().filter(|p| io::load_series(p).is_ok()) {
             self.series_open_project(ctx, p);
+            self.info(tr!("msg.session_restored"));
             return;
         }
+        // Le projet a été enregistré depuis ailleurs après cette sauvegarde :
+        // « Enregistrer » le remplacerait par ce travail-ci. On le dit, sans
+        // rien demander.
+        let modified = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        let newer = project.as_ref().filter(|p| modified(p).zip(at).is_some_and(|(file, session)| file > session));
+        let notice = match newer {
+            Some(p) => tr!("msg.session_project_newer", file = p.file_name().unwrap_or_default().to_string_lossy()),
+            None => tr!("msg.session_restored").to_owned(),
+        };
         // L'échelle gardée d'un travail précédent ne concerne pas celui-ci.
         self.kept_scale = Default::default();
         let (active, shared_scale) = (series.active.min(n - 1), series.shared_scale);
@@ -280,12 +344,18 @@ impl MeterOscopeApp {
         }
         self.project_path = project;
         self.marks.unsaved = dirty;
+        self.info(notice);
     }
 
     /// Sessions précédentes, dans le menu du bouton « Ouvrir » : celles que
     /// cette instance n'a pas reprises au lancement (lancement avec un
-    /// fichier, autre instance fermée depuis).
+    /// fichier, autre instance fermée depuis, travail remplacé). La liste
+    /// est relue tant que le menu est ouvert.
     pub(super) fn session_menu(&mut self, ui: &mut Ui) {
+        if self.autosave.listed.is_none_or(|t| t.elapsed() >= LIST_INTERVAL) {
+            self.session_refresh_others();
+            ui.ctx().request_repaint_after(LIST_INTERVAL);
+        }
         if self.autosave.others.is_empty() {
             return;
         }
@@ -293,6 +363,8 @@ impl MeterOscopeApp {
         ui.weak(tr!("session.previous"));
         let mut picked = None;
         for o in &self.autosave.others {
+            // Montrée à l'utilisateur : son délai de suppression court de là.
+            session::mark_seen(&o.dir);
             let name = if o.title.is_empty() { tr!("session.untitled") } else { o.title.as_str() };
             if ui.button(format!("🕘  {}", tr!("session.item", name = name, n = o.images))).on_hover_text(tr!("session.resume_tip")).clicked() {
                 picked = Some(o.dir.clone());
@@ -308,18 +380,15 @@ impl MeterOscopeApp {
     /// Reprend la session d'un autre emplacement à la place du travail en
     /// cours, qui reste récupérable par Ctrl+Z comme à l'ouverture d'un projet.
     pub(super) fn resume_session(&mut self, ctx: &egui::Context, dir: &Path) {
-        // Le travail en cours cède la place (mis de côté s'il n'est pas enregistré).
+        if self.autosave.saver.is_none() {
+            return;
+        }
+        // Le travail en cours cède la place (mis de côté s'il y a lieu).
         self.clear_workspace(ctx);
-        let Some(saver) = &self.autosave.saver else { return };
-        // Aucune écriture en cours pendant que la session change d'emplacement.
-        saver.sync();
-        let saved = saver.slot().absorb(dir);
+        let saved = self.autosave.saver.as_ref().and_then(|s| s.adopt(dir));
         self.session_refresh_others();
         match saved {
-            Some(saved) => {
-                self.restore_session(ctx, saved);
-                self.info(tr!("msg.session_restored"));
-            }
+            Some(saved) => self.restore_session(ctx, saved),
             None => self.error(tr!("msg.session_unavailable")),
         }
     }

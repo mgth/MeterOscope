@@ -18,7 +18,13 @@
 //! Travail remplacé : un travail non enregistré qui quitte l'écran (nouveau
 //! travail, projet ouvert, annulation) est *mis de côté* dans un emplacement
 //! à lui ([`park`]). Il n'est pas repris d'office au lancement suivant, mais
-//! reste proposé parmi les sessions précédentes.
+//! reste proposé parmi les sessions précédentes. Rien n'est copié : son
+//! emplacement lui est laissé, et l'instance en prend un autre.
+//!
+//! Suppression : jamais la session qui va être reprise, quel que soit son
+//! âge. Une autre session n'est supprimée que 30 jours après avoir été
+//! *montrée* dans la liste des sessions précédentes ([`mark_seen`]) : aucun
+//! travail ne disparaît sans que l'utilisateur l'ait eu sous les yeux.
 //!
 //! Plantage : chaque fichier est écrit à côté puis renommé. La fiche porte
 //! l'empreinte du projet auquel elle se rapporte ; si elle ne correspond pas
@@ -29,11 +35,11 @@ use image::RgbaImage;
 use meteroscope_core::Document;
 use meteroscope_io as io;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 const SESSION_FILE: &str = "session.meteroscope";
@@ -43,12 +49,17 @@ const IMAGES_DIR: &str = "images";
 /// Témoin d'un emplacement dont l'instance s'est fermée sans rien d'ouvert :
 /// le lancement suivant ne reprend alors pas une session plus ancienne.
 const EMPTY_FILE: &str = "empty";
-/// Une session que personne n'a reprise au bout de ce délai est supprimée.
+/// Témoin d'une session déjà montrée à l'utilisateur dans la liste des
+/// sessions précédentes ; sa date fait courir [`MAX_AGE`].
+const SEEN_FILE: &str = "seen";
+/// Une session proposée à l'utilisateur et qu'il n'a pas reprise au bout de
+/// ce délai est supprimée. Une session qu'il n'a jamais vue ne l'est jamais.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// Dossier des sessions de l'utilisateur.
 pub fn root() -> Option<PathBuf> {
-    Some(dirs::data_dir()?.join("meteroscope").join("sessions"))
+    // Données propres à la machine (chemins de fichiers locaux) : pas le profil itinérant de Windows.
+    Some(dirs::data_local_dir()?.join("meteroscope").join("sessions"))
 }
 
 /// D'où viennent les pixels d'une image de la session.
@@ -107,6 +118,8 @@ pub struct Saved {
     pub series: io::SeriesProject,
     pub project: Option<PathBuf>,
     pub dirty: bool,
+    /// Date de la sauvegarde.
+    pub at: Option<SystemTime>,
 }
 
 /// Session d'un autre emplacement, proposée à la reprise.
@@ -221,6 +234,8 @@ impl Slot {
         let meta = Meta { project: shot.project.clone(), dirty: shot.dirty, title: shot.title.clone(), images: n, parked: shot.parked, checksum: checksum(&written) };
         write_atomic(&self.dir.join(META_FILE), serde_json::to_string_pretty(&meta)?.as_bytes())?;
         let _ = std::fs::remove_file(self.dir.join(EMPTY_FILE));
+        // Nouvel état : il n'a pas encore été montré.
+        let _ = std::fs::remove_file(self.dir.join(SEEN_FILE));
         Ok(())
     }
 
@@ -232,7 +247,7 @@ impl Slot {
         }
         // Fiche absente ou d'une autre écriture : modifié, sans projet d'origine.
         let (project, dirty) = self.meta().map_or((None, true), |m| (m.project, m.dirty));
-        Some(Saved { series, project, dirty })
+        Some(Saved { series, project, dirty, at: self.saved_at() })
     }
 
     /// Vide l'emplacement (le dossier et son verrou restent, pour resservir).
@@ -240,7 +255,14 @@ impl Slot {
         let _ = std::fs::remove_file(self.session_file());
         let _ = std::fs::remove_file(self.dir.join(META_FILE));
         let _ = std::fs::remove_file(self.dir.join(EMPTY_FILE));
+        let _ = std::fs::remove_file(self.dir.join(SEEN_FILE));
         let _ = std::fs::remove_dir_all(self.images_dir());
+    }
+
+    /// Proposée à l'utilisateur depuis plus de [`MAX_AGE`] sans être reprise.
+    fn expired(&self) -> bool {
+        let seen = std::fs::metadata(self.dir.join(SEEN_FILE)).and_then(|m| m.modified()).ok();
+        seen.is_some_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE))
     }
 
     /// Supprime les images de session que la session enregistrée ne cite
@@ -257,31 +279,6 @@ impl Slot {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-    }
-
-    /// Reprend ici la session d'un autre emplacement, qui est vidé. La
-    /// session de cet emplacement-ci est remplacée. `None`, sans rien
-    /// changer, si l'autre est tenu par une instance ou n'a pas de session.
-    pub fn absorb(&self, other: &Path) -> Option<Saved> {
-        let other = Slot::lock(other)?;
-        other.read()?;
-        std::fs::create_dir_all(self.images_dir()).ok()?;
-        // Les images d'abord (leurs noms sont uniques), puis le projet, qui
-        // les cite par chemin relatif : une copie interrompue laisse l'autre
-        // emplacement intact.
-        for entry in std::fs::read_dir(other.images_dir()).into_iter().flatten().flatten() {
-            std::fs::copy(entry.path(), self.images_dir().join(entry.file_name())).ok()?;
-        }
-        write_atomic(&self.session_file(), &std::fs::read(other.session_file()).ok()?).ok()?;
-        // La fiche suit ; reprise, la session n'est plus « de côté ».
-        match other.meta() {
-            Some(meta) => write_atomic(&self.dir.join(META_FILE), serde_json::to_string_pretty(&Meta { parked: false, ..meta }).ok()?.as_bytes()).ok()?,
-            None => drop(std::fs::remove_file(self.dir.join(META_FILE))),
-        }
-        let _ = std::fs::remove_file(self.dir.join(EMPTY_FILE));
-        let saved = self.read()?;
-        other.clear();
-        Some(saved)
     }
 }
 
@@ -312,19 +309,14 @@ fn empty_slot(root: &Path, mut free: Vec<Slot>) -> Option<Slot> {
 /// Prend un emplacement pour cette instance.
 ///
 /// `restore` (lancement sans fichier) : l'emplacement libre où une instance
-/// a écrit en dernier, avec sa session ; si elle s'était fermée sans rien
-/// d'ouvert, rien n'est repris. Sinon (lancement avec un fichier), ou s'il
-/// n'y a rien à reprendre : un emplacement libre *sans* session, pour ne
-/// rien écraser ; les sessions existantes restent dans le leur, proposées
-/// par [`others`].
+/// a écrit en dernier, avec sa session, quel que soit son âge ; si elle
+/// s'était fermée sans rien d'ouvert, rien n'est repris. Sinon (lancement
+/// avec un fichier), ou s'il n'y a rien à reprendre : un emplacement libre
+/// *sans* session, pour ne rien écraser ; les sessions existantes restent
+/// dans le leur, proposées par [`others`].
 pub fn open(root: &Path, restore: bool) -> Option<(Slot, Option<Saved>)> {
     let mut free: Vec<Slot> = slot_dirs(root).iter().filter_map(|(_, d)| Slot::lock(d)).collect();
-    for s in &free {
-        let expired = s.saved_at().is_some_and(|t| t.elapsed().is_ok_and(|age| age > MAX_AGE));
-        if expired {
-            s.clear();
-        }
-    }
+    let mut chosen = None;
     if restore {
         // Du plus récent au plus ancien ; les travaux mis de côté ne sont pas
         // repris d'office, et une session illisible est sautée.
@@ -336,59 +328,39 @@ pub fn open(root: &Path, restore: bool) -> Option<(Slot, Option<Saved>)> {
                 break;
             }
             if let Some(saved) = free[i].read() {
-                let slot = free.swap_remove(i);
-                slot.prune_images();
-                return Some((slot, Some(saved)));
+                chosen = Some((free.swap_remove(i), saved));
+                break;
             }
         }
+    }
+    // Seulement maintenant, et jamais la session reprise : celles que
+    // l'utilisateur a vues proposées il y a longtemps sans les reprendre.
+    for s in free.iter().filter(|s| s.expired()) {
+        s.clear();
+    }
+    if let Some((slot, saved)) = chosen {
+        slot.prune_images();
+        return Some((slot, Some(saved)));
     }
     let slot = empty_slot(root, free)?;
     slot.prune_images();
     Some((slot, None))
 }
 
-/// Met de côté le travail `shot` dans un emplacement à lui, que l'instance
-/// ne garde pas : il y reste proposé à la reprise quoi qu'il arrive ensuite
-/// à l'emplacement `own`. Les images tenues par `own` y sont recopiées.
-/// Renvoie le dossier de l'emplacement.
-pub fn park(root: &Path, own: &Slot, mut shot: Shot) -> Option<PathBuf> {
-    let free: Vec<Slot> = slot_dirs(root).iter().filter(|(_, d)| d != own.dir()).filter_map(|(_, d)| Slot::lock(d)).collect();
-    let slot = empty_slot(root, free)?;
-    slot.clear();
-    std::fs::create_dir_all(slot.images_dir()).ok()?;
-    for i in &mut shot.images {
-        // Une image de `own` citée comme fichier (travail repris) devient une copie d'ici.
-        if let Source::File(Some(p)) = &i.source
-            && p.starts_with(own.images_dir())
-            && let Some(name) = p.file_name().and_then(|n| n.to_str())
-        {
-            i.source = Source::Kept { name: name.to_owned(), pixels: None };
-        }
-        if let Source::Kept { name, .. } = &i.source {
-            let from = own.images_dir().join(name);
-            if from.is_file() {
-                std::fs::copy(from, slot.images_dir().join(name)).ok()?;
-            }
-        }
-    }
-    shot.parked = true;
-    slot.write(&shot).ok()?;
-    Some(slot.dir().to_owned())
-}
-
-/// Retire un travail mis de côté par [`park`] (il est revenu à l'écran).
-pub fn unpark(dir: &Path) {
-    if let Some(slot) = Slot::lock(dir).filter(Slot::is_parked) {
-        slot.clear();
+/// Note que ces sessions viennent d'être montrées à l'utilisateur (liste des
+/// sessions précédentes) : c'est de là que court leur délai de suppression.
+pub fn mark_seen(dir: &Path) {
+    let seen = dir.join(SEEN_FILE);
+    if dir.join(SESSION_FILE).is_file() && !seen.exists() {
+        let _ = std::fs::write(seen, "");
     }
 }
 
-/// Sessions des autres emplacements libres (aucune instance ne les tient),
-/// de la plus récente à la plus ancienne.
-pub fn others(root: &Path, own: &Slot) -> Vec<Other> {
+/// Sessions des emplacements libres (aucune instance ne les tient, celle-ci
+/// comprise), de la plus récente à la plus ancienne.
+pub fn others(root: &Path) -> Vec<Other> {
     let mut found: Vec<(SystemTime, Other)> = slot_dirs(root)
         .into_iter()
-        .filter(|(_, d)| d != own.dir())
         .filter_map(|(_, d)| {
             let slot = Slot::lock(&d)?;
             let at = slot.saved_at()?;
@@ -401,76 +373,191 @@ pub fn others(root: &Path, own: &Slot) -> Vec<Other> {
     found.into_iter().map(|(_, o)| o).collect()
 }
 
+/// Emplacement d'un travail mis de côté, connu une fois l'écriture faite
+/// (`None` avant, ou si elle a échoué).
+pub type Parked = Arc<Mutex<Option<PathBuf>>>;
+
 enum Msg {
     Shot(Box<Shot>),
+    /// Met de côté ce travail, qui quitte l'écran.
+    Park(Box<Shot>, Parked),
+    /// Ce travail mis de côté revient à l'écran.
+    Unpark(Parked),
+    /// Reprend la session de cet emplacement.
+    Adopt(PathBuf, Sender<Option<Saved>>),
     /// Répond quand tout ce qui précède est écrit.
+    #[cfg_attr(not(test), allow(dead_code))]
     Sync(Sender<()>),
 }
 
+/// Ce que le fil d'écriture rapporte à l'interface.
+#[derive(Debug, PartialEq)]
+pub enum Event {
+    Saved,
+    /// Sauvegarde impossible (message à montrer) ; à retenter.
+    Failed(String),
+}
+
+/// État du fil d'écriture : l'emplacement tenu par l'instance.
+struct Worker {
+    root: PathBuf,
+    /// `None` : aucun emplacement n'a pu être pris ; on réessaie à chaque écriture.
+    slot: Option<Slot>,
+    images_dir: Arc<Mutex<Option<PathBuf>>>,
+    events: Sender<Event>,
+}
+
+impl Worker {
+    fn set_slot(&mut self, slot: Option<Slot>) {
+        *self.images_dir.lock().unwrap_or_else(|e| e.into_inner()) = slot.as_ref().map(Slot::images_dir);
+        self.slot = slot;
+    }
+
+    /// Écrit dans l'emplacement tenu (pris au besoin) et rapporte le résultat.
+    fn write(&mut self, shot: &Shot) -> bool {
+        if self.slot.is_none() {
+            let free = slot_dirs(&self.root).iter().filter_map(|(_, d)| Slot::lock(d)).collect();
+            let slot = empty_slot(&self.root, free);
+            self.set_slot(slot);
+        }
+        let result = match &self.slot {
+            Some(slot) => slot.write(shot).map_err(|e| format!("{e:#}")),
+            None => Err(self.root.to_string_lossy().into_owned()),
+        };
+        let ok = result.is_ok();
+        let _ = self.events.send(result.map_or_else(Event::Failed, |()| Event::Saved));
+        ok
+    }
+
+    /// Passe à l'emplacement `dir` s'il est libre et tient une session ;
+    /// celui que l'on quitte, qui ne tient plus rien à garder, est vidé.
+    fn switch_to(&mut self, dir: &Path) -> Option<Saved> {
+        if self.slot.as_ref().is_some_and(|s| s.dir() == dir) {
+            return self.slot.as_ref()?.read();
+        }
+        let new = Slot::lock(dir)?;
+        let saved = new.read()?;
+        if let Some(old) = &self.slot {
+            old.clear();
+        }
+        self.set_slot(Some(new));
+        Some(saved)
+    }
+
+    fn handle(&mut self, msg: Msg) {
+        match msg {
+            Msg::Shot(shot) => {
+                self.write(&shot);
+            }
+            Msg::Park(mut shot, parked) => {
+                shot.parked = true;
+                let dir = self.write(&shot).then(|| self.slot.as_ref().map(|s| s.dir().to_owned())).flatten();
+                *parked.lock().unwrap_or_else(|e| e.into_inner()) = dir;
+                // L'emplacement est laissé à ce travail, tel qu'il y est écrit
+                // (même si cette dernière écriture a échoué : la sauvegarde
+                // précédente y reste) ; la suite s'écrit dans un autre.
+                if self.slot.as_ref().is_some_and(Slot::has_session) {
+                    self.set_slot(None);
+                }
+            }
+            Msg::Unpark(parked) => {
+                let dir = parked.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(dir) = dir {
+                    self.switch_to(&dir);
+                }
+            }
+            Msg::Adopt(dir, reply) => {
+                let _ = reply.send(self.switch_to(&dir));
+            }
+            Msg::Sync(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+}
+
 /// Fil qui écrit les sauvegardes : l'encodage des images ne bloque pas
-/// l'interface. Seule la dernière sauvegarde en attente est écrite.
+/// l'interface. D'une suite de sauvegardes en attente, seule la dernière
+/// est écrite.
 pub struct Saver {
-    slot: Arc<Slot>,
     tx: Option<Sender<Msg>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+    thread: Option<std::thread::JoinHandle<Option<Slot>>>,
+    events: Receiver<Event>,
+    images_dir: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl Saver {
-    pub fn new(slot: Slot) -> Self {
-        let slot = Arc::new(slot);
+    /// `root` : dossier de tous les emplacements ; `slot` : celui de l'instance.
+    pub fn new(root: &Path, slot: Slot) -> Self {
         let (tx, rx) = channel::<Msg>();
-        let worker = Arc::clone(&slot);
+        let (events_tx, events) = channel();
+        let images_dir = Arc::new(Mutex::new(Some(slot.images_dir())));
+        let mut worker = Worker { root: root.to_owned(), slot: Some(slot), images_dir: Arc::clone(&images_dir), events: events_tx };
         let thread = std::thread::Builder::new()
             .name("session".to_owned())
             .spawn(move || {
-                while let Ok(mut msg) = rx.recv() {
-                    // Une sauvegarde plus récente attend déjà : celle-ci est périmée.
-                    let mut waiting = vec![];
-                    loop {
-                        match (msg, rx.try_recv()) {
-                            (Msg::Sync(ack), next) => {
-                                waiting.push(ack);
-                                match next {
-                                    Ok(n) => msg = n,
-                                    Err(_) => break,
-                                }
-                            }
-                            (Msg::Shot(_), Ok(n @ Msg::Shot(_))) => msg = n,
-                            (Msg::Shot(shot), next) => {
-                                if let Err(e) = worker.write(&shot) {
-                                    eprintln!("meteroscope: sauvegarde de session impossible: {e:#}");
-                                }
-                                match next {
-                                    Ok(n) => msg = n,
-                                    Err(_) => break,
-                                }
-                            }
-                        }
+                let mut queue = VecDeque::new();
+                loop {
+                    let Some(msg) = queue.pop_front().or_else(|| rx.recv().ok()) else { break };
+                    queue.extend(rx.try_iter());
+                    // Une sauvegarde plus récente suit immédiatement : celle-ci est périmée.
+                    if matches!(msg, Msg::Shot(_)) && matches!(queue.front(), Some(Msg::Shot(_))) {
+                        continue;
                     }
-                    for ack in waiting {
-                        let _ = ack.send(());
-                    }
+                    worker.handle(msg);
                 }
+                worker.slot
             })
             .ok();
-        Self { slot, tx: Some(tx), thread }
+        Self { tx: Some(tx), thread, events, images_dir }
     }
 
-    pub fn slot(&self) -> &Slot {
-        &self.slot
+    fn post(&self, msg: Msg) -> bool {
+        self.tx.as_ref().is_some_and(|tx| tx.send(msg).is_ok())
+    }
+
+    /// Dossier d'images de l'emplacement tenu en ce moment.
+    pub fn images_dir(&self) -> Option<PathBuf> {
+        self.images_dir.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Résultats des écritures faites depuis le dernier appel.
+    pub fn events(&self) -> Vec<Event> {
+        self.events.try_iter().collect()
     }
 
     /// Demande l'écriture de `shot` (sans attendre).
     pub fn send(&self, shot: Shot) {
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(Msg::Shot(Box::new(shot)));
-        }
+        self.post(Msg::Shot(Box::new(shot)));
     }
 
-    /// Attend que les sauvegardes demandées soient écrites.
+    /// Met de côté le travail `shot`, qui quitte l'écran (sans attendre) :
+    /// il garde l'emplacement, la suite s'écrit dans un autre.
+    pub fn park(&self, shot: Shot) -> Parked {
+        let parked = Parked::default();
+        self.post(Msg::Park(Box::new(shot), Arc::clone(&parked)));
+        parked
+    }
+
+    /// Le travail mis de côté revient à l'écran : son emplacement redevient
+    /// celui de l'instance (sans attendre).
+    pub fn unpark(&self, parked: Parked) {
+        self.post(Msg::Unpark(parked));
+    }
+
+    /// Reprend la session de l'emplacement `dir`, qui devient celui de
+    /// l'instance. `None`, sans rien changer, s'il est tenu par une autre
+    /// instance ou n'a pas de session lisible.
+    pub fn adopt(&self, dir: &Path) -> Option<Saved> {
+        let (reply, answer) = channel();
+        self.post(Msg::Adopt(dir.to_owned(), reply)).then(|| answer.recv().ok()).flatten().flatten()
+    }
+
+    /// Attend que tout ce qui a été demandé soit écrit.
+    #[cfg(test)]
     pub fn sync(&self) {
         let (ack, done) = channel();
-        if self.tx.as_ref().is_some_and(|tx| tx.send(Msg::Sync(ack)).is_ok()) {
+        if self.post(Msg::Sync(ack)) {
             let _ = done.recv();
         }
     }
@@ -480,10 +567,9 @@ impl Saver {
     pub fn finish(&mut self, last: Shot) {
         self.send(last);
         self.tx = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
+        if let Some(slot) = self.thread.take().and_then(|t| t.join().ok()).flatten() {
+            slot.prune_images();
         }
-        self.slot.prune_images();
     }
 }
 
@@ -587,15 +673,17 @@ mod tests {
         let (second, restored) = open(root, true).unwrap();
         assert!(restored.is_none(), "la session tenue par une autre instance n'est pas reprise");
         assert_ne!(second.dir(), first.dir());
-        assert!(others(root, &second).is_empty(), "ni proposée");
-        assert!(second.absorb(first.dir()).is_none(), "ni absorbée");
-        second.write(&shot("b.png", 2)).unwrap();
+        assert!(others(root).is_empty(), "ni proposée");
+        let second = Saver::new(root, second);
+        assert!(second.adopt(first.dir()).is_none(), "ni reprise à la demande");
+        second.send(shot("b.png", 2));
+        second.sync();
         assert_eq!(first.read().unwrap().series.images[0].document.measurements.len(), 1);
         // Les deux fermées : la plus récente est reprise, l'autre reste proposée.
         drop((first, second));
-        let (slot, restored) = open(root, true).unwrap();
+        let (_slot, restored) = open(root, true).unwrap();
         assert_eq!(restored.unwrap().series.images[0].document.measurements.len(), 2);
-        let rest = others(root, &slot);
+        let rest = others(root);
         assert_eq!(rest.len(), 1);
         assert_eq!((rest[0].title.as_str(), rest[0].images), ("piece", 1));
     }
@@ -612,15 +700,16 @@ mod tests {
         drop(first);
         let (with_file, restored) = open(root, false).unwrap();
         assert!(restored.is_none() && !with_file.has_session());
-        let rest = others(root, &with_file);
+        let rest = others(root);
         assert_eq!(rest.len(), 1);
-        // Reprise à la demande : la session passe dans l'emplacement courant.
-        let saved = with_file.absorb(&rest[0].dir).unwrap();
+        // Reprise à la demande : son emplacement devient celui de l'instance.
+        let saver = Saver::new(root, with_file);
+        let saved = saver.adopt(&rest[0].dir).unwrap();
         assert_eq!(saved.series.images[0].document.measurements.len(), 4);
         let path = saved.series.images[0].image_path.clone().unwrap();
-        assert!(path.starts_with(with_file.images_dir()) && path.is_file());
-        assert!(others(root, &with_file).is_empty(), "l'autre emplacement est vidé");
-        drop(with_file);
+        assert!(path.starts_with(saver.images_dir().unwrap()) && path.is_file());
+        assert!(others(root).is_empty(), "elle n'est plus proposée : c'est la session en cours");
+        drop(saver);
         // Sans fichier ensuite : elle revient d'elle-même.
         let (_, restored) = open(root, true).unwrap();
         assert_eq!(restored.unwrap().series.images[0].document.measurements.len(), 4);
@@ -642,47 +731,137 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         with_file.write(&Shot::default()).unwrap();
         drop(with_file);
-        let (slot, restored) = open(root, true).unwrap();
+        let (_slot, restored) = open(root, true).unwrap();
         assert!(restored.is_none());
         // La session plus ancienne n'a pas bougé : elle reste proposée.
-        assert_eq!(others(root, &slot).len(), 1);
+        assert_eq!(others(root).len(), 1);
     }
 
-    /// Travail mis de côté : gardé sur disque avec ses images, proposé à la
-    /// reprise, jamais repris d'office ; retiré s'il revient à l'écran.
+    /// Recule la date d'un fichier de `days` jours.
+    fn age(file: &Path, days: u64) {
+        let then = SystemTime::now() - Duration::from_secs(days * 24 * 3600);
+        File::options().write(true).open(file).unwrap().set_modified(then).unwrap();
+    }
+
+    /// Une session n'est jamais supprimée pour son âge quand elle va être
+    /// reprise, ni tant que l'utilisateur ne l'a pas vue proposée.
+    #[test]
+    fn age_des_sessions() {
+        meteroscope_i18n::set_language("fr");
+        let dir = TestDir::new("session-age");
+        let root = &dir.0;
+        // Travail non enregistré, fermé, relancé cinq semaines plus tard.
+        let (slot, _) = open(root, true).unwrap();
+        slot.write(&shot("a.png", 3)).unwrap();
+        age(&slot.session_file(), 35);
+        drop(slot);
+        let (slot, restored) = open(root, true).unwrap();
+        assert_eq!(restored.unwrap().series.images[0].document.measurements.len(), 3);
+        assert!(slot.images_dir().join("a.png").is_file());
+        drop(slot);
+        // Non reprise (lancement avec un fichier), jamais montrée : elle reste, même très vieille.
+        let (with_file, _) = open(root, false).unwrap();
+        assert_eq!(others(root).len(), 1);
+        let old = others(root)[0].dir.clone();
+        age(&old.join(SESSION_FILE), 400);
+        drop(with_file);
+        let (with_file, _) = open(root, false).unwrap();
+        assert_eq!(others(root).len(), 1);
+        // Montrée dans la liste : le délai court de là, pas de la sauvegarde.
+        mark_seen(&old);
+        drop(with_file);
+        let (with_file, _) = open(root, false).unwrap();
+        assert_eq!(others(root).len(), 1, "vue à l'instant : gardée");
+        age(&old.join(SEEN_FILE), 31);
+        // Même vue il y a longtemps, la session qui va être reprise n'est pas supprimée.
+        drop(with_file);
+        let (slot, restored) = open(root, true).unwrap();
+        assert!(restored.is_some());
+        // Elle vient d'être réécrite : de nouveau jamais vue.
+        slot.write(&shot("a.png", 3)).unwrap();
+        assert!(!slot.dir().join(SEEN_FILE).exists());
+        drop(slot);
+        // Proposée il y a plus de 30 jours et laissée là : supprimée.
+        mark_seen(&old);
+        age(&old.join(SEEN_FILE), 31);
+        let (_with_file, _) = open(root, false).unwrap();
+        assert!(others(root).is_empty());
+        assert!(!old.join(SESSION_FILE).exists() && !old.join(IMAGES_DIR).exists());
+    }
+
+    /// Travail mis de côté : il garde son emplacement et ses images, sans
+    /// copie ; proposé à la reprise, jamais repris d'office ; s'il revient à
+    /// l'écran, son emplacement redevient celui de l'instance.
     #[test]
     fn travail_mis_de_cote() {
         meteroscope_i18n::set_language("fr");
         let dir = TestDir::new("session-de-cote");
         let root = &dir.0;
         let (own, _) = open(root, true).unwrap();
-        own.write(&shot("a.png", 3)).unwrap();
-        // Le même travail, images déjà écrites : citées par leur fichier ou par leur nom.
-        let mut replaced = shot("a.png", 3);
-        replaced.images[0].source = Source::File(Some(own.images_dir().join("a.png")));
-        let parked = park(root, &own, replaced).unwrap();
-        assert_ne!(parked, own.dir());
-        // L'emplacement de l'instance passe à autre chose, puis elle se ferme.
-        own.write(&Shot::default()).unwrap();
-        own.prune_images();
-        let rest = others(root, &own);
-        assert_eq!(rest.iter().map(|o| &o.dir).collect::<Vec<_>>(), [&parked]);
-        drop(own);
+        let first = own.dir().to_owned();
+        let mut saver = Saver::new(root, own);
+        saver.send(shot("a.png", 3));
+        // « Nouveau travail » : le travail quitte l'écran.
+        let parked = saver.park(shot("a.png", 3));
+        saver.send(Shot::default());
+        saver.sync();
+        assert_eq!(parked.lock().unwrap().as_deref(), Some(first.as_path()));
+        assert_ne!(saver.images_dir().unwrap(), first.join(IMAGES_DIR), "l'instance écrit ailleurs");
+        assert_eq!(others(root).iter().map(|o| &o.dir).collect::<Vec<_>>(), [&first]);
+        // Fermeture sans y revenir.
+        saver.finish(Shot::default());
+        assert!(first.join(IMAGES_DIR).join("a.png").is_file(), "ses images ne sont pas nettoyées");
         let (slot, restored) = open(root, true).unwrap();
         assert!(restored.is_none(), "un travail mis de côté n'est pas repris d'office");
-        // Repris à la demande, avec son image (copiée, pas citée chez l'autre).
-        let saved = slot.absorb(&parked).unwrap();
+        // Repris à la demande.
+        let mut saver = Saver::new(root, slot);
+        let saved = saver.adopt(&first).unwrap();
         assert_eq!(saved.series.images[0].document.measurements.len(), 3);
         assert!(saved.series.images[0].image_path.as_ref().unwrap().is_file());
-        drop(slot);
         // Reprise, c'est la session courante : elle revient au lancement suivant.
+        saver.finish(shot("a.png", 3));
         let (slot, restored) = open(root, true).unwrap();
         assert!(restored.is_some());
-        // Mis de côté puis revenu à l'écran : l'emplacement est vidé.
-        let again = park(root, &slot, shot("c.png", 1)).unwrap();
-        assert_eq!(others(root, &slot).len(), 1);
-        unpark(&again);
-        assert!(others(root, &slot).is_empty());
+        // Mis de côté puis revenu à l'écran (Ctrl+Z) : plus rien de proposé,
+        // et l'instance écrit de nouveau dans son emplacement.
+        let saver = Saver::new(root, slot);
+        let again = saver.park(shot("a.png", 3));
+        saver.send(shot("c.png", 1));
+        saver.sync();
+        assert_eq!(others(root).len(), 1);
+        saver.unpark(again);
+        saver.sync();
+        assert!(others(root).is_empty());
+        assert_eq!(saver.images_dir().unwrap(), first.join(IMAGES_DIR));
+    }
+
+    /// Une écriture qui échoue est rapportée, et la suivante retentée ; une
+    /// mise de côté qui échoue n'écrase pas ce que l'emplacement tenait.
+    #[test]
+    fn echecs_d_ecriture() {
+        meteroscope_i18n::set_language("fr");
+        let dir = TestDir::new("session-echecs");
+        let root = &dir.0;
+        let (own, _) = open(root, true).unwrap();
+        let first = own.dir().to_owned();
+        let saver = Saver::new(root, own);
+        // Image impossible à écrire (sous-dossier inexistant).
+        let bad = || shot("absent/a.png", 7);
+        saver.send(bad());
+        saver.sync();
+        assert!(matches!(saver.events().as_slice(), [Event::Failed(m)] if !m.is_empty()));
+        saver.send(shot("a.png", 1));
+        saver.sync();
+        assert_eq!(saver.events(), [Event::Saved]);
+        // Mise de côté en échec : pas d'emplacement annoncé, et la suite
+        // s'écrit ailleurs sans toucher à la dernière sauvegarde réussie.
+        let parked = saver.park(bad());
+        saver.send(shot("b.png", 2));
+        saver.sync();
+        assert!(parked.lock().unwrap().is_none());
+        assert!(matches!(saver.events().as_slice(), [Event::Failed(_), Event::Saved]));
+        assert_ne!(saver.images_dir().unwrap(), first.join(IMAGES_DIR));
+        assert_eq!(others(root).iter().map(|o| (&o.dir, o.images)).collect::<Vec<_>>(), [(&first, 1)]);
     }
 
     /// Le fil d'écriture : la dernière sauvegarde demandée est sur le disque
@@ -691,17 +870,18 @@ mod tests {
     fn fil_d_ecriture_et_menage() {
         meteroscope_i18n::set_language("fr");
         let dir = TestDir::new("session-fil");
-        let mut saver = Saver::new(Slot::lock(&dir.0.join("1")).unwrap());
+        let slot_dir = dir.0.join("1");
+        let mut saver = Saver::new(&dir.0, Slot::lock(&slot_dir).unwrap());
         saver.send(shot("a.png", 1));
         saver.sync();
-        assert!(saver.slot().images_dir().join("a.png").is_file());
+        assert!(slot_dir.join(IMAGES_DIR).join("a.png").is_file());
         for k in 2..6 {
             saver.send(shot("b.png", k));
         }
         saver.finish(shot("c.png", 9));
-        let saved = saver.slot().read().unwrap();
-        assert_eq!(saved.series.images[0].document.measurements.len(), 9);
-        let mut left: Vec<_> = std::fs::read_dir(saver.slot().images_dir()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        let slot = Slot::lock(&slot_dir).expect("emplacement rendu à la fermeture");
+        assert_eq!(slot.read().unwrap().series.images[0].document.measurements.len(), 9);
+        let mut left: Vec<_> = std::fs::read_dir(slot.images_dir()).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
         left.sort();
         assert_eq!(left, ["c.png"]);
     }

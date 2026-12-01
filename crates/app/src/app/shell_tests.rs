@@ -249,7 +249,7 @@ fn l_application_part_des_reglages() {
     meteroscope_i18n::set_language("fr");
     let mut s = crate::settings::Settings::default();
     s.set_filter(None);
-    s.set_profile(&ProfileParams { band: 7.0, ..Default::default() });
+    s.set_profile(&ProfileParams { band: 7.0, ..Default::default() }, true);
     let mut groups = meteroscope_panels::GroupTools::default();
     groups.remember(Tool::Draw(meteroscope_core::ShapeKind::Arc));
     s.set_group_tools(&groups);
@@ -265,7 +265,7 @@ fn l_application_part_des_reglages() {
 
 /// Un travail non enregistré que l'on remplace reste sur le disque, proposé
 /// parmi les sessions précédentes, même si l'application se ferme ensuite ;
-/// s'il revient par Ctrl+Z, il n'y est plus en double.
+/// s'il revient par Ctrl+Z, il n'y est plus proposé.
 #[test]
 fn travail_remplace_garde_sur_le_disque() {
     let dir = TestDir::new("shell-session-remplace");
@@ -276,13 +276,15 @@ fn travail_remplace_garde_sur_le_disque() {
     marker(&mut app, 1.0);
     app.series_frame(&ctx);
     app.autosave_frame(&ctx);
+    app.session_settle();
     assert!(app.autosave.others.is_empty());
     // Ctrl+N par mégarde.
     app.new_work(&ctx);
+    app.session_settle();
     assert_eq!(app.autosave.others.len(), 1, "le travail remplacé est proposé");
-    let parked = app.autosave.others[0].dir.clone();
     // Ctrl+Z : il revient à l'écran, plus rien de côté.
     app.undo(&ctx);
+    app.session_settle();
     assert_eq!(app.doc.measurements.len(), 1);
     assert!(app.autosave.others.is_empty());
     // De nouveau remplacé, puis fermeture sans y revenir.
@@ -293,9 +295,8 @@ fn travail_remplace_garde_sur_le_disque() {
     next.autosave_start(&ctx, Some(root), true);
     assert!(next.image.is_none(), "fermé sans rien d'ouvert : rien n'est repris d'office");
     assert_eq!(next.autosave.others.len(), 1);
-    let dir_of = next.autosave.others[0].dir.clone();
-    assert!(dir_of == parked || dir_of.is_dir());
-    next.resume_session(&ctx, &dir_of);
+    let parked = next.autosave.others[0].dir.clone();
+    next.resume_session(&ctx, &parked);
     assert_eq!(next.doc.measurements.len(), 1);
     assert_eq!(next.image.as_ref().map(|i| i.get_pixel(0, 0).0), Some([4, 5, 6, 255]));
     assert!(next.is_dirty() && next.autosave.others.is_empty());
@@ -310,7 +311,125 @@ fn travail_enregistre_non_mis_de_cote() {
     app.autosave_start(&ctx, Some(dir.0.join("sessions")), true);
     app.open_paths(&ctx, vec![dir.png("a.png", 40, 30)]);
     app.series_frame(&ctx);
+    assert!(!app.work_to_keep());
     app.new_work(&ctx);
+    app.session_settle();
     assert!(app.autosave.others.is_empty());
+    app.autosave_finish();
+}
+
+/// Un collage sans aucune mesure est du travail à garder : aucun fichier ne
+/// contient cette image. Remplacé puis l'application fermée, il reste
+/// proposé avec ses pixels.
+#[test]
+fn collage_sans_mesure_garde() {
+    let dir = TestDir::new("shell-session-collage");
+    let root = dir.0.join("sessions");
+    let (ctx, mut app) = start();
+    app.autosave_start(&ctx, Some(root.clone()), true);
+    app.add_image(&ctx, RgbaImage::from_pixel(8, 6, image::Rgba([7, 7, 7, 255])), None);
+    app.series_frame(&ctx);
+    app.autosave_frame(&ctx);
+    assert!(!app.is_dirty(), "coller n'est pas modifier…");
+    assert!(app.work_to_keep(), "… mais l'image n'existe nulle part ailleurs");
+    app.new_work(&ctx);
+    app.autosave_finish();
+    drop(app);
+    let (ctx, mut next) = start();
+    next.autosave_start(&ctx, Some(root), true);
+    assert_eq!(next.autosave.others.len(), 1);
+    let parked = next.autosave.others[0].dir.clone();
+    next.resume_session(&ctx, &parked);
+    assert_eq!(next.image.as_ref().map(|i| i.get_pixel(0, 0).0), Some([7, 7, 7, 255]), "{:?}", next.toast.as_ref().map(|t| &t.0));
+    // Repris, il est marqué non enregistré, et reste à garder.
+    assert!(next.is_dirty() && next.work_to_keep());
+    next.autosave_finish();
+}
+
+/// Une sauvegarde qui échoue est dite dans la barre d'état, une seule fois,
+/// et retentée ; elle réussit dès que la cause disparaît.
+#[test]
+fn echec_de_sauvegarde_signale_et_retente() {
+    let dir = TestDir::new("shell-session-echec");
+    let root = dir.0.join("sessions");
+    let (ctx, mut app) = start();
+    app.autosave_start(&ctx, Some(root.clone()), true);
+    app.add_image(&ctx, RgbaImage::new(8, 6), None);
+    app.series_frame(&ctx);
+    // Le dossier d'images de l'emplacement est remplacé par un fichier : écriture impossible.
+    let images = root.join("1").join("images");
+    let _ = std::fs::remove_dir_all(&images);
+    std::fs::write(&images, "").unwrap();
+    app.autosave_frame(&ctx);
+    app.session_settle();
+    assert!(app.toast.as_ref().is_some_and(|t| t.1), "échec signalé");
+    assert!(app.autosave.key.is_none(), "à retenter même si le travail ne change pas");
+    app.toast = None;
+    app.autosave.checked = None;
+    app.autosave_frame(&ctx);
+    app.session_settle();
+    assert!(app.toast.is_none(), "pas de message à chaque essai");
+    // La cause disparaît : la sauvegarde suivante passe.
+    std::fs::remove_file(&images).unwrap();
+    app.autosave.checked = None;
+    app.autosave_frame(&ctx);
+    app.session_settle();
+    assert!(app.autosave.key.is_some() && !app.autosave.failing);
+    assert!(root.join("1").join("session.meteroscope").is_file());
+    app.autosave_finish();
+}
+
+/// Session modifiée reprise alors que son projet a été enregistré depuis
+/// ailleurs : c'est dit à la reprise, puisque « Enregistrer » le remplacerait.
+#[test]
+fn projet_enregistre_ailleurs_depuis_la_session() {
+    let dir = TestDir::new("shell-session-projet");
+    let slot = Slot::lock(&dir.0.join("sessions").join("1")).unwrap();
+    let (ctx, mut app) = start();
+    app.open_paths(&ctx, vec![dir.png("a.png", 40, 30), dir.png("b.png", 40, 30)]);
+    let project = dir.0.join("piece.meteroscope");
+    app.project_path = Some(project.clone());
+    app.save_project(false);
+    marker(&mut app, 1.0);
+    // Session plus récente que le projet : reprise ordinaire.
+    let (_ctx, back) = relaunch(&mut app, &slot);
+    assert!(back.is_dirty());
+    assert_eq!(back.toast.as_ref().map(|t| t.0.as_str()), Some(meteroscope_i18n::tr!("msg.session_restored")));
+    // Le projet est réenregistré ailleurs après la sauvegarde de la session.
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::File::options().write(true).open(&project).unwrap().set_modified(later).unwrap();
+    let (_ctx, back) = relaunch(&mut app, &slot);
+    assert!(back.is_dirty() && back.project_path.as_deref() == Some(project.as_path()));
+    let said = back.toast.as_ref().map(|t| t.0.clone()).unwrap();
+    assert!(said.contains("piece.meteroscope") && said != meteroscope_i18n::tr!("msg.session_restored"), "{said}");
+}
+
+/// La liste des sessions précédentes est relue à l'ouverture du menu : une
+/// autre instance fermée entre-temps y apparaît, et une session montrée est
+/// notée comme vue (son délai de suppression ne court que de là).
+#[test]
+fn menu_des_sessions_relu_a_l_ouverture() {
+    let dir = TestDir::new("shell-session-menu-relu");
+    let root = dir.0.join("sessions");
+    // Une autre instance, avec un travail non enregistré.
+    let (ctx, mut other) = start();
+    other.autosave_start(&ctx, Some(root.clone()), true);
+    other.add_image(&ctx, RgbaImage::new(8, 6), None);
+    other.series_frame(&ctx);
+    other.autosave_frame(&ctx);
+    other.session_settle();
+    let (ctx, mut app) = start();
+    app.autosave_start(&ctx, Some(root.clone()), true);
+    assert!(app.autosave.others.is_empty(), "tenue par l'autre instance");
+    other.autosave_finish();
+    drop(other);
+    // Le menu s'ouvre plus tard.
+    app.autosave.listed = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(2));
+    let mut out = ctx.run_pass(egui::RawInput::default(), |ctx| {
+        egui::Area::new(egui::Id::unique("menu")).show(ctx, |ui| app.session_menu(ui));
+    });
+    out.textures_delta.clear();
+    assert_eq!(app.autosave.others.len(), 1);
+    assert!(app.autosave.others[0].dir.join("seen").is_file());
     app.autosave_finish();
 }
