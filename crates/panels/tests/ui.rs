@@ -56,6 +56,165 @@ fn palette_groupe_les_outils_semblables() {
     assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
 }
 
+/// Palette avec un pas de temps fixe, pour simuler un appui long.
+fn palette_harness_timed() -> Harness<'static, (Tool, GroupTools)> {
+    Harness::builder().with_step_dt(0.05).build_ui_state(
+        |ui, (tool, memory): &mut (Tool, GroupTools)| {
+            tool_palette(ui, tool, memory);
+        },
+        (Tool::Select, GroupTools::default()),
+    )
+}
+
+fn pointer(harness: &Harness<'static, (Tool, GroupTools)>, pos: egui::Pos2, pressed: bool) {
+    harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+}
+
+/// Appui maintenu sur le bouton d'un groupe pendant `secs` secondes.
+fn hold(harness: &mut Harness<'static, (Tool, GroupTools)>, label: &str, secs: f32) -> egui::Pos2 {
+    let at = harness.get_by_label(label).rect().center();
+    harness.hover_at(at);
+    harness.step();
+    pointer(harness, at, true);
+    for _ in 0..(secs / 0.05).ceil() as usize {
+        harness.step();
+    }
+    at
+}
+
+#[test]
+fn appui_long_puis_glisser_jusqu_a_l_outil() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    // Appui court : rien ne s'ouvre encore.
+    hold(&mut harness, "Cercle", 0.2);
+    assert!(harness.query_by_label("Cercle 3 points").is_none());
+    // Appui long : le volet s'ouvre, bouton toujours enfoncé.
+    for _ in 0..6 {
+        harness.step();
+    }
+    let target = harness.get_by_label("Cercle 3 points").rect().center();
+    // On glisse jusqu'à l'outil et on relâche dessus.
+    harness.hover_at(target);
+    harness.step();
+    pointer(&harness, target, false);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+    assert!(harness.query_by_label("Cercle").is_none(), "le volet se referme et le bouton montre l'outil choisi");
+}
+
+#[test]
+fn appui_long_relache_sur_place_puis_clic() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    let at = hold(&mut harness, "Cercle", 0.6);
+    // Relâché sur place : ce n'est pas un clic, le volet reste ouvert.
+    pointer(&harness, at, false);
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Select);
+    harness.get_by_label("Cercle 3 points").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+}
+
+#[test]
+fn appui_long_choisit_l_outil_au_point_de_relachement() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    hold(&mut harness, "Cercle", 0.6);
+    let target = harness.get_by_label("Cercle 3 points").rect().center();
+    let next = harness.get_by_label("Arc").rect().center();
+    harness.hover_at(target);
+    harness.step();
+    // Relâchement sur « Cercle 3 points », puis le pointeur continue sur « Arc »
+    // dans la même image (`event` en ferait deux images distinctes).
+    let events = &mut harness.input_mut().events;
+    events.push(egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    events.push(egui::Event::PointerMoved(next));
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+}
+
+#[test]
+fn contact_annule_arrete_l_appui_long() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    hold(&mut harness, "Cercle", 0.6);
+    harness.event(egui::Event::PointerGone);
+    harness.step();
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    harness.step();
+    // Un clic court suivant choisit bien l'outil montré.
+    harness.get_by_label("Cercle").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle));
+}
+
+#[test]
+fn appui_long_du_bouton_du_milieu_n_ouvre_rien() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    let at = harness.get_by_label("Cercle").rect().center();
+    harness.hover_at(at);
+    harness.step();
+    let middle = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    harness.event(middle(true));
+    for _ in 0..12 {
+        harness.step();
+    }
+    assert!(harness.query_by_label("Cercle 3 points").is_none());
+    harness.event(middle(false));
+    harness.step();
+}
+
+#[test]
+fn second_appui_long_garde_le_volet_ouvert() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    let at = hold(&mut harness, "Cercle", 0.6);
+    pointer(&harness, at, false);
+    harness.step();
+    harness.step();
+    // Second appui long sur le bouton du groupe, volet ouvert (« Cercle » y
+    // figure aussi : on appuie au même endroit que la première fois).
+    pointer(&harness, at, true);
+    for _ in 0..12 {
+        harness.step();
+    }
+    pointer(&harness, at, false);
+    harness.step();
+    harness.step();
+    assert!(harness.query_by_label("Cercle 3 points").is_some(), "le volet reste ouvert");
+    harness.get_by_label("Cercle 3 points").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+}
+
+#[test]
+fn clic_court_sur_un_groupe_choisit_son_outil() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    harness.get_by_label("Cercle").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle));
+    assert!(harness.query_by_label("Cercle 3 points").is_none(), "pas de volet pour un clic court");
+}
+
 #[test]
 fn palette_montre_l_outil_retenu_au_lancement() {
     meteroscope_i18n::set_language("fr");

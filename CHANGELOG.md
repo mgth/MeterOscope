@@ -14,7 +14,9 @@
 - Annotations : texte (X) et flèche (F), saisis directement sur l'image ; Maj+Entrée passe à la
   ligne, et le texte garde ses lignes à l'écran comme dans l'image annotée, le SVG et le PDF.
 - Palette regroupée : les outils semblables partagent un bouton, chacun garde son raccourci ;
-  l'outil montré par chaque groupe est retenu d'un lancement à l'autre.
+  l'outil montré par chaque groupe est retenu d'un lancement à l'autre. Un appui long (ou un clic
+  droit) sur le bouton ouvre le groupe : on glisse jusqu'à l'outil voulu et on relâche dessus, ou
+  on relâche sur place et on clique l'outil.
 - Épaisseur des traits réglable dans la barre d'état.
 - Aimantation : pendant le tracé, le point s'accroche aux points remarquables des autres mesures
   (coins, milieux, centres, intersections) ; Alt pour s'en passer.
