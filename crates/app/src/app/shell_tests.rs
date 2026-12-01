@@ -433,3 +433,49 @@ fn menu_des_sessions_relu_a_l_ouverture() {
     assert!(app.autosave.others[0].dir.join("seen").is_file());
     app.autosave_finish();
 }
+
+/// Les touches d'édition que l'aide annonce à la main (lues par la liste et
+/// par la vue image, hors de la table de la coquille) agissent comme annoncé.
+#[test]
+fn les_touches_d_edition_de_l_aide_agissent() {
+    use crate::help::{ARROWS, DUPLICATE, SELECT_ALL};
+    let (ctx, mut app) = start();
+    app.add_image(&ctx, RgbaImage::new(200, 100), None);
+    marker(&mut app, 10.0);
+    marker(&mut app, 20.0);
+    // Une passe d'interface avec la liste des mesures et la vue image.
+    // La vue ne lit le clavier que devant une image.
+    let tex = ctx.load_texture("essai", egui::ColorImage::filled([200, 100], egui::Color32::GRAY), Default::default());
+    let pass = |app: &mut MeterOscopeApp, modifiers: egui::Modifiers, key: egui::Key| {
+        let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), ..Default::default() };
+        raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        let mut out = ctx.run_pass(raw, |ctx| {
+            egui::Area::new(egui::Id::unique("liste")).show(ctx, |ui| {
+                meteroscope_panels::measurements_panel(ui, &mut app.doc);
+            });
+            egui::Area::new(egui::Id::unique("vue")).show(ctx, |ui| {
+                ui.set_min_size(egui::vec2(400.0, 300.0));
+                app.canvas.show(ui, &mut app.doc, Some((&tex, [200, 100])));
+            });
+        });
+        out.textures_delta.clear();
+    };
+    let none = egui::Modifiers::NONE;
+    // Tout sélectionner, puis dupliquer : deux copies.
+    app.doc.selected = app.doc.measurements.first().map(|m| m.id);
+    pass(&mut app, none, egui::Key::F13);
+    pass(&mut app, SELECT_ALL.modifiers, SELECT_ALL.logical_key);
+    assert_eq!(meteroscope_panels::selection(&ctx, &app.doc).len(), 2);
+    pass(&mut app, DUPLICATE.modifiers, DUPLICATE.logical_key);
+    assert_eq!(app.doc.measurements.len(), 4);
+    // Flèches : la mesure sélectionnée avance d'un pixel, de dix avec Maj.
+    let id = app.doc.add(Shape::Marker { p: Pt::new(50.0, 50.0) });
+    app.doc.selected = Some(id);
+    let at = |app: &MeterOscopeApp| app.doc.get(id).map(|m| m.shape.points()[0]).unwrap();
+    pass(&mut app, none, egui::Key::F13);
+    assert!(ARROWS.contains(&egui::Key::ArrowRight) && ARROWS.contains(&egui::Key::ArrowDown));
+    pass(&mut app, none, egui::Key::ArrowRight);
+    assert_eq!(at(&app), Pt::new(51.0, 50.0));
+    pass(&mut app, egui::Modifiers::SHIFT, egui::Key::ArrowDown);
+    assert_eq!(at(&app), Pt::new(51.0, 60.0));
+}

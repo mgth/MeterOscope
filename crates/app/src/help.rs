@@ -4,14 +4,19 @@
 //! (`shortcuts::BINDINGS`) et ceux des outils dans la palette : ce sont les
 //! listes mêmes qui sont exécutées, l'aide ne peut pas s'en écarter.
 //!
-//! Seule exception, la section « Dans l'image » : ces touches (terminer un
-//! tracé, contraindre, déplacer la vue) sont lues à l'intérieur de la vue
-//! image (`meteroscope_canvas`), qui n'en publie pas la liste. Elles sont
-//! donc recopiées ici à la main, dans [`canvas_rows`], à tenir en accord
-//! avec `Canvas::show`.
+//! Exceptions, recopiées ici à la main parce que le code qui lit ces touches
+//! n'en publie pas la liste :
+//!
+//! - « Dans l'image » ([`canvas_rows`]) : terminer un tracé, contraindre,
+//!   déplacer la vue, lus dans `Canvas::show` (`meteroscope_canvas`) ;
+//! - « Mesures » ([`edit_rows`]) : tout sélectionner et dupliquer, lus par la
+//!   liste (`meteroscope_panels::list`), flèches lues par la vue
+//!   (`meteroscope_canvas::keys`). Un test de la coquille
+//!   (`les_touches_d_edition_de_l_aide_agissent`) presse ces touches et
+//!   vérifie qu'elles font ce que l'aide annonce.
 
 use crate::shortcuts::BINDINGS;
-use egui::{Key, RichText, Ui};
+use egui::{Key, KeyboardShortcut, Modifiers, RichText, Ui};
 use meteroscope_i18n::tr;
 use meteroscope_panels::{TOOLS, tool_name, tool_shortcut};
 
@@ -45,6 +50,7 @@ pub fn sections(ctx: &egui::Context) -> Vec<Section> {
         Section { title: tr!("help.general"), rows: general },
         Section { title: tr!("help.tools"), rows: tools },
         Section { title: tr!("help.drawing"), rows: drawing },
+        Section { title: tr!("help.measures"), rows: edit_rows(ctx) },
     ]
 }
 
@@ -58,6 +64,24 @@ fn canvas_rows() -> Vec<(String, String)> {
         (names.shift.to_owned(), tr!("help.draw_constrain").to_owned()),
         (names.alt.to_owned(), tr!("help.draw_free").to_owned()),
         (Key::Space.name().to_owned(), tr!("help.draw_pan").to_owned()),
+    ]
+}
+
+/// Tout sélectionner, dupliquer (liste des mesures).
+pub const SELECT_ALL: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::A);
+pub const DUPLICATE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::D);
+/// Flèches : déplacer la sélection ou la poignée active ; avec Maj, dix fois plus loin.
+pub const ARROWS: [Key; 4] = [Key::ArrowLeft, Key::ArrowRight, Key::ArrowUp, Key::ArrowDown];
+
+/// Édition des mesures au clavier (liste et vue image) : écrites à la main,
+/// voir le commentaire du module.
+fn edit_rows(ctx: &egui::Context) -> Vec<(String, String)> {
+    let arrows = ARROWS.map(|k| k.symbol_or_name()).join(" ");
+    vec![
+        (ctx.format_shortcut(&SELECT_ALL), tr!("help.select_all").to_owned()),
+        (ctx.format_shortcut(&DUPLICATE), tr!("multi.duplicate").to_owned()),
+        (arrows.clone(), tr!("help.nudge").to_owned()),
+        (format!("{}+{arrows}", egui::ModifierNames::NAMES.shift), tr!("help.nudge_fast").to_owned()),
     ]
 }
 
@@ -105,6 +129,8 @@ impl Help {
                 // Deux colonnes : les raccourcis généraux et de tracé, puis les outils.
                 ui.vertical(|ui| {
                     section(ui, &all[0]);
+                    ui.add_space(10.0);
+                    section(ui, &all[3]);
                     ui.add_space(10.0);
                     section(ui, &all[2]);
                 });
@@ -157,6 +183,9 @@ mod tests {
         // La capture caméra (touche lue dans la table par `app/live`) et les touches de la vue image.
         assert!(all[0].rows.iter().any(|(k, l)| k == "Enter" && l == tr!("shortcut.capture")));
         assert_eq!(all[2].rows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Enter", "Backspace", "Shift", "Alt", "Space"]);
+        // Édition des mesures (PR 28).
+        assert_eq!(all[3].rows.len(), 4);
+        assert!(all[3].rows[0].0.ends_with('A') && all[3].rows[1].0.ends_with('D') && all[3].rows[3].0.starts_with("Shift+"));
         assert!(all[1].rows.iter().any(|(k, l)| k == "L" && l == tool_name(meteroscope_core::Tool::Draw(meteroscope_core::ShapeKind::Length))));
     }
 
