@@ -27,4 +27,10 @@ impl Stats {
         let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         Some(Stats { n, sum, mean, sd, min, max })
     }
+
+    /// Écart-type d'échantillon, qui n'existe pas pour une seule valeur
+    /// (`None` : partout affiché « — »).
+    pub fn std_dev(&self) -> Option<f64> {
+        (self.n >= 2).then_some(self.sd)
+    }
 }

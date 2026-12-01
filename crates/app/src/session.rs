@@ -573,6 +573,17 @@ impl Saver {
     }
 }
 
+/// L'emplacement n'est rendu qu'une fois le fil d'écriture arrêté : on
+/// l'attend, pour qu'il soit libre dès que le `Saver` n'existe plus.
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

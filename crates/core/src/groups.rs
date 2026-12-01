@@ -12,14 +12,19 @@ use std::collections::BTreeMap;
 /// Statistiques d'un type de mesure : (type, grandeur, unité, stats).
 pub type KindStats = (ShapeKind, Quantity, String, Stats);
 
+/// Trie des noms de groupes et retire les doublons. Tri sans casse,
+/// départagé par l'orthographe exacte : les doublons exacts deviennent
+/// voisins (« Lot », « lot », « Lot » → deux groupes).
+pub(crate) fn sort_groups(v: &mut Vec<String>) {
+    v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+    v.dedup();
+}
+
 impl Document {
     /// Noms des groupes utilisés, triés, sans doublon (le groupe vide n'en est pas un).
     pub fn groups(&self) -> Vec<String> {
         let mut v: Vec<String> = self.measurements.iter().map(|m| m.group.clone()).filter(|g| !g.is_empty()).collect();
-        // Tri sans casse, départagé par l'orthographe exacte : les doublons
-        // exacts deviennent voisins (« Lot », « lot », « Lot » → deux groupes).
-        v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
-        v.dedup();
+        sort_groups(&mut v);
         v
     }
 
@@ -72,20 +77,10 @@ impl Document {
     }
 
     /// Statistiques par groupe puis par type, comme [`Document::summary`] :
-    /// groupes triés, « sans groupe » ("") en dernier, groupes sans valeur omis.
+    /// groupes triés, « sans groupe » ("") en dernier, groupes sans valeur
+    /// omis. Même calcul que pour une série ([`crate::series::series_summary_by_group`]).
     pub fn summary_by_group(&self) -> Vec<(String, Vec<KindStats>)> {
-        let mut names = self.groups();
-        names.push(String::new());
-        names
-            .into_iter()
-            .filter_map(|g| {
-                let mut sub = Document::new();
-                sub.measurements = self.measurements.iter().filter(|m| m.group == g).cloned().collect();
-                sub.calibration = self.calibration.clone();
-                let s = sub.summary();
-                (!s.is_empty()).then_some((g, s))
-            })
-            .collect()
+        crate::series::series_summary_by_group(&[self])
     }
 
     /// Mesures dans l'ordre de la liste regroupée : par groupe (ordre de

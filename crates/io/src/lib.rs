@@ -31,7 +31,7 @@ pub use image_io::can_save_extension;
 pub use perspective::warp_perspective;
 pub use presets::{scale_presets_from_json, scale_presets_to_json};
 pub use profile::{measure_profile, profile_csv_string};
-pub use pdf::{ReportInfo, today};
+pub use pdf::{ReportInfo, SeriesReport, today};
 pub use svg::SvgBackground;
 pub use project::{PROJECT_FORMAT_VERSION, SERIES_FORMAT_VERSION, SeriesImage, SeriesProject, load_series, save_series};
 pub use rotate::{
@@ -39,7 +39,7 @@ pub use rotate::{
     straighten_scale,
 };
 pub use series::{export_series_csv, image_dimensions, series_clipboard_table, series_csv_string, thumbnail};
-pub use table::format_precise;
+pub use table::{format_precise, stats_sections};
 pub use transform::{orient_image, orientation_transforms, sync_orientation, transform_point};
 
 /// Extensions d'image acceptées à l'ouverture (minuscules, sans point).
@@ -156,6 +156,13 @@ pub fn link_href(image: &Path, svg: &Path) -> String {
 /// des mesures et des statistiques. `filter` : filtre de redressement.
 pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, info: &ReportInfo) -> Result<Vec<u8>> {
     pdf::pdf_report(image, doc, filter, info)
+}
+
+/// Termine le rapport de série `report` (synthèse de `images`) et l'écrit dans `path`.
+pub fn write_series_report(report: SeriesReport, images: &[(String, &Document)], path: &Path) -> Result<()> {
+    let ctx = || tr!("export.failed", file = image_io::file_name(path));
+    let bytes = report.finish(images).with_context(ctx)?;
+    std::fs::write(path, bytes).map_err(|e| anyhow!(image_io::describe_io(&e))).with_context(ctx)
 }
 
 pub fn export_pdf(image: &RgbaImage, doc: &Document, filter: RotationFilter, info: &ReportInfo, path: &Path) -> Result<()> {

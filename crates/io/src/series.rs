@@ -2,10 +2,10 @@
 //! série. Le fichier projet (une image ou plusieurs) est dans `project.rs`.
 
 use crate::image_io::{describe_io, file_name};
-use crate::table::{csv_field, csv_separator, format_precise, measurement_rows, quantity_columns, tsv_field};
+use crate::table::{csv_field, csv_separator, measurement_rows, quantity_columns, stats_rows, tsv_field};
 use anyhow::{Context, Result, anyhow};
 use image::RgbaImage;
-use meteroscope_core::{Document, series_summary};
+use meteroscope_core::Document;
 use meteroscope_i18n::tr;
 use std::path::Path;
 
@@ -73,45 +73,6 @@ fn series_rows(images: &[(String, &Document)]) -> Vec<Vec<String>> {
     out
 }
 
-/// Bloc statistiques de la série + échelle(s).
-fn series_stats_rows(images: &[(String, &Document)]) -> Vec<Vec<String>> {
-    let mut rows: Vec<Vec<String>> = vec![
-        [tr!("stats.title"), tr!("table.quantity"), tr!("calib.unit"), "n", tr!("stats.mean"), tr!("stats.std_dev"), tr!("stats.min"), tr!("stats.max")]
-            .map(str::to_owned)
-            .to_vec(),
-    ];
-    for (kind, q, unit, s) in series_summary(images.iter().map(|(_, d)| *d)) {
-        rows.push(vec![
-            kind.label().to_owned(),
-            q.label().to_owned(),
-            unit,
-            s.n.to_string(),
-            format_precise(s.mean),
-            format_precise(s.sd),
-            format_precise(s.min),
-            format_precise(s.max),
-        ]);
-    }
-    let markers: usize = images.iter().map(|(_, d)| d.marker_count()).sum();
-    rows.push(vec![tr!("table.marker_count").to_owned(), markers.to_string()]);
-    rows.push(vec![tr!("table.image_count").to_owned(), images.len().to_string()]);
-    rows.push(vec![]);
-    let scale = |doc: &Document| match &doc.calibration.scale {
-        Some(s) => vec![format_precise(s.units_per_px), format!("{}/px", s.unit)],
-        None => vec![tr!("table.uncalibrated").to_owned()],
-    };
-    let same = images.windows(2).all(|w| w[0].1.calibration == w[1].1.calibration);
-    for (name, doc) in images.iter().take(if same { 1 } else { images.len() }) {
-        let mut row = vec![tr!("panel.scale").to_owned()];
-        if !same {
-            row.push(name.clone());
-        }
-        row.extend(scale(doc));
-        rows.push(row);
-    }
-    rows
-}
-
 /// Tableau de toute la série en CSV, comme [`crate::csv_string`] avec une
 /// colonne « Image » en tête ; `images` : (nom affiché, document).
 pub fn series_csv_string(images: &[(String, &Document)]) -> String {
@@ -125,7 +86,7 @@ pub fn series_csv_string(images: &[(String, &Document)]) -> String {
     };
     push(series_rows(images));
     push(vec![vec![]]);
-    push(series_stats_rows(images));
+    push(stats_rows(images, true));
     out
 }
 
@@ -403,7 +364,45 @@ Nombre d'images;3\r\n\
         assert!(lines[0].ends_with(";X (px);Y (px);Groupe"));
         assert_eq!(series_clipboard_table(&inverse).lines().next(), series_clipboard_table(&images).lines().next());
         // Une ligne de statistiques par unité, une ligne d'échelle par image.
-        assert!(s.contains("Longueur;Longueur;mm;1;5;0;5;5\r\nLongueur;Longueur;px;1;50;0;50;50\r\n"));
+        // Écart-type d'une seule valeur : « — », comme au CSV d'une image.
+        assert!(s.contains("Longueur;Longueur;mm;1;5;—;5;5\r\nLongueur;Longueur;px;1;50;—;50;50\r\n"), "{s}");
         assert!(s.ends_with("Échelle;a.jpg;0,1;mm/px\r\nÉchelle;b.jpg;non étalonnée (mesures en pixels)\r\n"));
+    }
+
+    /// Groupes répartis sur plusieurs images : statistiques par groupe sur
+    /// toute la série, présentées comme au CSV d'une image.
+    #[test]
+    fn csv_consolide_par_groupe() {
+        meteroscope_i18n::set_language("fr");
+        let mut a = doc(&[50.0, 100.0], Some((10.0, "mm")));
+        let mut b = doc(&[150.0, 300.0], Some((10.0, "mm")));
+        let (ia, ib): (Vec<u64>, Vec<u64>) = (a.measurements.iter().map(|m| m.id).collect(), b.measurements.iter().map(|m| m.id).collect());
+        a.set_group(&ia[..1], "Pièce A");
+        b.set_group(&ib[..1], "Pièce A");
+        b.set_group(&ib[1..], "Pièce B");
+        let images = [("a.jpg".to_owned(), &a), ("b.jpg".to_owned(), &b)];
+        let s = series_csv_string(&images);
+        assert!(s.contains("a.jpg;Longueur 1;Longueur;5;;;;;;;;;;;;;;;Pièce A\r\n"), "{s}");
+        let stats = s.split("\r\n\r\nStatistiques;").nth(1).unwrap();
+        let expected = "Grandeur;Unité;n;Moyenne;Écart-type;Min;Max\r\n\
+Groupe;Pièce A\r\n\
+Longueur;Longueur;mm;2;10;7,07107;5;15\r\n\
+Groupe;Pièce B\r\n\
+Longueur;Longueur;mm;1;30;—;30;30\r\n\
+Groupe;Sans groupe\r\n\
+Longueur;Longueur;mm;1;10;—;10;10\r\n\
+Nombre de marqueurs;0\r\n\
+Nombre d'images;2\r\n\
+\r\n\
+Échelle;0,1;mm/px\r\n";
+        assert_eq!(stats, expected);
+        // Le bloc est celui du CSV d'une image : une série d'une seule image
+        // donne les mêmes lignes (le nombre d'images en plus).
+        let one = series_csv_string(&[("a.jpg".to_owned(), &a)]);
+        let single = crate::csv_string(&a);
+        let tail = |t: &str| t.split("\r\n\r\n").nth(1).unwrap().replace("\r\nNombre d'images;1", "");
+        assert_eq!(tail(&one), tail(&single));
+        // La copie du tableau porte le groupe de chaque mesure.
+        assert!(series_clipboard_table(&images).lines().nth(4).unwrap().ends_with("\tPièce B"));
     }
 }

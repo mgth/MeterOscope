@@ -37,7 +37,8 @@
 
 use crate::calibration::Calibration;
 use crate::document::Document;
-use crate::measure::{Quantity, ShapeKind};
+use crate::groups::{KindStats, sort_groups};
+use crate::measure::{Measurement, Quantity, ShapeKind};
 use crate::stats::Stats;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -644,16 +645,44 @@ impl Series {
 /// Statistiques par type sur plusieurs documents, comme
 /// [`Document::summary`] : (type, grandeur, unité, stats). Les valeurs
 /// d'unités différentes ne sont pas mélangées (une ligne par unité).
-pub fn series_summary<'a>(docs: impl IntoIterator<Item = &'a Document>) -> Vec<(ShapeKind, Quantity, String, Stats)> {
+pub fn series_summary<'a>(docs: impl IntoIterator<Item = &'a Document>) -> Vec<KindStats> {
+    summary_where(docs, |_| true)
+}
+
+/// Statistiques des mesures retenues par `keep`, sur plusieurs documents.
+fn summary_where<'a>(docs: impl IntoIterator<Item = &'a Document>, keep: impl Fn(&Measurement) -> bool) -> Vec<KindStats> {
     let mut groups: BTreeMap<(ShapeKind, String), (Quantity, Vec<f64>)> = BTreeMap::new();
     for doc in docs {
-        for m in &doc.measurements {
+        for m in doc.measurements.iter().filter(|m| keep(m)) {
             if let Some(v) = m.shape.values(&doc.calibration).into_iter().next() {
                 groups.entry((m.shape.kind(), v.unit.clone())).or_insert_with(|| (v.quantity, vec![])).1.push(v.value);
             }
         }
     }
     groups.into_iter().filter_map(|((k, u), (q, vals))| Stats::of(&vals).map(|s| (k, q, u, s))).collect()
+}
+
+/// Groupes utilisés dans l'ensemble des documents, triés comme
+/// [`Document::groups`] (un groupe présent sur deux images n'en fait qu'un).
+pub fn series_groups(docs: &[&Document]) -> Vec<String> {
+    let mut v: Vec<String> = docs.iter().flat_map(|d| d.groups()).collect();
+    sort_groups(&mut v);
+    v
+}
+
+/// Statistiques par groupe puis par type sur plusieurs documents, comme
+/// [`Document::summary_by_group`] : groupes triés, « sans groupe » ("") en
+/// dernier, groupes sans valeur omis.
+pub fn series_summary_by_group(docs: &[&Document]) -> Vec<(String, Vec<KindStats>)> {
+    let mut names = series_groups(docs);
+    names.push(String::new());
+    names
+        .into_iter()
+        .filter_map(|g| {
+            let s = summary_where(docs.iter().copied(), |m| m.group == g);
+            (!s.is_empty()).then_some((g, s))
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -994,5 +1023,30 @@ mod tests {
         s.activate(0, &mut doc);
         s.add(vec![img("c.jpg")], &mut doc);
         assert_eq!(doc.calibration.scale.as_ref().unwrap().units_per_px, 0.1);
+    }
+
+    #[test]
+    fn statistiques_de_serie_par_groupe() {
+        meteroscope_i18n::set_language("fr");
+        let mut a = Document::new();
+        let a1 = a.add(line(10.0));
+        a.add(line(20.0));
+        a.set_group(&[a1], "lot");
+        let mut b = Document::new();
+        let b1 = b.add(line(30.0));
+        let b2 = b.add(line(40.0));
+        b.set_group(&[b1], "Lot");
+        b.set_group(&[b2], "lot");
+        // « lot » est sur les deux images : un seul groupe ; « Lot » en est un autre.
+        assert_eq!(series_groups(&[&a, &b]), ["Lot", "lot"]);
+        let s = series_summary_by_group(&[&a, &b]);
+        let flat: Vec<(&str, usize, f64)> = s.iter().map(|(g, st)| (g.as_str(), st[0].3.n, st[0].3.mean)).collect();
+        assert_eq!(flat, [("Lot", 1, 30.0), ("lot", 2, 25.0), ("", 1, 20.0)]);
+        // Une image seule : mêmes chiffres que son document.
+        assert_eq!(series_summary_by_group(&[&a]), a.summary_by_group());
+        assert_eq!(series_summary([&a]), a.summary());
+        // L'écart-type d'une seule valeur n'existe pas.
+        assert_eq!(s[0].1[0].3.std_dev(), None);
+        assert!(s[1].1[0].3.std_dev().is_some_and(|sd| (sd - 21.2132).abs() < 1e-3));
     }
 }
