@@ -3,7 +3,7 @@
 //! vue, échangés avec ceux de l'image à l'entrée et à la sortie du mode.
 
 use super::{MeterOscopeApp, Mode};
-use egui::{Key, Ui};
+use egui::Ui;
 use image::RgbaImage;
 use meteroscope_core::{Pt, ShapeKind, Tool};
 use meteroscope_core::rescale::Rescale;
@@ -14,7 +14,7 @@ impl MeterOscopeApp {
     /// place de ceux de l'image (qui sont gardés pour le retour).
     pub(super) fn enter_camera(&mut self, ctx: &egui::Context) {
         self.camera_mode();
-        self.camera.start(ctx);
+        self.camera.start(ctx, self.settings.camera.as_deref());
     }
 
     /// Passage en mode caméra, sans démarrer le périphérique.
@@ -102,7 +102,7 @@ impl MeterOscopeApp {
     pub(super) fn live_view(&mut self, ui: &mut Ui) -> Option<Pt> {
         let ctx = ui.ctx().clone();
         ui.add_space(4.0);
-        self.camera.controls(ui);
+        self.camera.controls(ui, &mut self.settings);
         ui.add_space(4.0);
         let capture = self.camera.capture_bar(ui);
         if let Some(r) = self.camera.poll(&ctx) {
@@ -114,7 +114,7 @@ impl MeterOscopeApp {
         // Le flux est toujours affiché droit, pivoté par la carte graphique.
         self.canvas.set_baked(None);
         let out = self.canvas.show(ui, &mut self.doc, self.camera.texture());
-        self.camera.overlay(ui, rect, &self.canvas, &self.doc.calibration);
+        self.camera.overlay(ui, rect, &self.canvas, &self.doc.calibration, self.settings.reticle());
         if let Some(id) = out.created {
             self.profiles.created(&mut self.doc, id);
         }
@@ -126,10 +126,14 @@ impl MeterOscopeApp {
         let enter = !ctx.egui_wants_keyboard_input()
             && !self.dialog_open()
             && !self.canvas.is_drawing()
-            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, crate::shortcuts::key_of(crate::shortcuts::Action::Capture)));
         if (capture || enter)
             && let Some(img) = self.camera.snapshot()
         {
+            // La caméra qui a servi à capturer est proposée la première fois suivante.
+            if let Some(name) = self.camera.device_name().map(str::to_owned) {
+                self.settings.set_camera(&name);
+            }
             self.freeze(&ctx, img);
         }
         out.cursor

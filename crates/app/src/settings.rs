@@ -1,15 +1,33 @@
-//! Réglages retenus d'un lancement à l'autre : fichiers récents, dernier
-//! dossier, unité d'échelle, nombre de décimales, épaisseur des traits. Un
-//! fichier JSON du dossier
-//! de configuration, lu avec tolérance (fichier absent ou abîmé : valeurs par
-//! défaut, champ par champ).
+//! Réglages retenus d'un lancement à l'autre, tous dans un seul fichier
+//! `settings.json` du dossier de configuration : fichiers récents, dernier
+//! dossier, unité d'échelle, décimales, épaisseur des traits, langue, filtre
+//! de redressement, préréglages d'échelle, outils des groupes de la palette,
+//! réticule, caméra, réglages par défaut du profil d'intensité.
+//!
+//! Lecture tolérante (fichier absent ou abîmé : valeurs par défaut, champ par
+//! champ). Seul ce module lit et écrit le dossier de configuration (la
+//! fenêtre exceptée, tenue par eframe). Les réglages savent dans quel fichier
+//! ils s'enregistrent : ceux que construisent les tests (`Settings::default`)
+//! n'en ont pas et n'écrivent donc jamais chez l'utilisateur.
+//!
+//! Avant ce module, chaque réglage avait son fichier : `language` et `camera`
+//! depuis la version 1.1.0 publiée, `rotation_filter`, `scale_presets.json`,
+//! `tool_groups.json` et `reticle` seulement dans des versions de
+//! développement de la 1.2.0. Tous sont repris au premier lancement puis
+//! supprimés ([`Settings::load_dir`]).
 
 use egui::{ComboBox, Ui};
 use meteroscope_canvas::{DEFAULT_LINE_WIDTH, MAX_LINE_WIDTH, MIN_LINE_WIDTH};
+use crate::reticle::Reticle;
 use meteroscope_core::measure::{MAX_DECIMALS, format_number_with};
+use meteroscope_core::profile::ProfileParams;
+use meteroscope_core::{ScalePresets, Tool};
 use meteroscope_i18n::tr;
+use meteroscope_io::RotationFilter;
+use meteroscope_panels::GroupTools;
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Nombre de fichiers récents retenus.
@@ -28,19 +46,86 @@ pub struct Settings {
     /// Épaisseur de base des traits dessinés sur l'image, en pixels écran
     /// (`None` : épaisseur par défaut). Voir [`Settings::line_width`].
     pub line_width: Option<f32>,
+    /// Langue imposée (`None` : celle du système).
+    pub language: Option<String>,
+    /// Filtre de redressement : identifiant d'un filtre, ou [`GPU`] pour la
+    /// rotation par la carte graphique (`None` : filtre par défaut).
+    rotation_filter: Option<String>,
+    /// Préréglages d'échelle et option « garder l'échelle ».
+    scale_presets: Option<ScalePresets>,
+    /// Dernier outil choisi dans chaque groupe de la palette (identifiant de
+    /// groupe → outil).
+    tool_groups: Option<BTreeMap<String, Tool>>,
+    /// Réticule du flux caméra (identifiant).
+    reticle: Option<String>,
+    /// Dernière caméra qui a servi à capturer.
+    pub camera: Option<String>,
+    /// Réglages donnés aux nouveaux profils d'intensité : les derniers choisis.
+    pub profile: Option<ProfileParams>,
+    /// Fichier où ces réglages s'enregistrent (`None` : nulle part).
+    #[serde(skip)]
+    file: Option<PathBuf>,
+    /// Un réglage a changé sans être encore écrit (geste en cours).
+    #[serde(skip)]
+    pending: bool,
 }
 
-fn settings_file() -> Option<PathBuf> {
-    // Les tests ne lisent ni n'écrivent les réglages de l'utilisateur.
-    if cfg!(test) {
-        return None;
-    }
-    Some(dirs::config_dir()?.join("meteroscope").join("settings.json"))
+/// Valeur enregistrée pour « sans filtre » (rotation par la carte graphique).
+const GPU: &str = "gpu";
+const FILE_NAME: &str = "settings.json";
+
+/// Dossier de configuration de l'application.
+fn config_dir() -> Option<PathBuf> {
+    Some(dirs::config_dir()?.join("meteroscope"))
 }
 
 /// Fichier de la taille et de la position de la fenêtre (tenu par eframe).
 pub fn window_file() -> Option<PathBuf> {
-    Some(dirs::config_dir()?.join("meteroscope").join("window.ron"))
+    Some(config_dir()?.join("window.ron"))
+}
+
+/// Anciens fichiers de préférences (un réglage chacun), repris dans
+/// `settings.json` puis supprimés. Renvoie ceux qui existaient.
+fn migrate_legacy(dir: &Path, s: &mut Settings) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut read = |name: &str| {
+        let file = dir.join(name);
+        let text = std::fs::read_to_string(&file).ok()?;
+        found.push(file);
+        Some(text)
+    };
+    // Un réglage déjà présent dans `settings.json` est plus récent : il gagne.
+    let language = read("language");
+    let filter = read("rotation_filter");
+    let presets = read("scale_presets.json");
+    let groups = read("tool_groups.json");
+    let reticle = read("reticle");
+    let camera = read("camera");
+    let word = |t: Option<String>| t.map(|t| t.trim().to_owned()).filter(|t| !t.is_empty());
+    s.language = s.language.take().or(word(language).and_then(|t| known_language(&t)));
+    s.rotation_filter = s.rotation_filter.take().or(word(filter).and_then(|t| known_filter(&t)));
+    s.scale_presets = s.scale_presets.take().or(presets.map(|t| meteroscope_io::scale_presets_from_json(&t)));
+    s.tool_groups = s.tool_groups.take().or(groups.map(|t| tool_groups(&serde_json::from_str(&t).unwrap_or(Value::Null))));
+    s.reticle = s.reticle.take().or(word(reticle).filter(|t| Reticle::from_id(t).is_some()));
+    s.camera = s.camera.take().or(word(camera));
+    found
+}
+
+fn known_language(tag: &str) -> Option<String> {
+    meteroscope_i18n::LANGUAGES.iter().find(|l| l.tag == tag).map(|l| l.tag.to_owned())
+}
+
+/// Identifiant de filtre reconnu (un filtre inconnu d'une autre version
+/// revient au filtre par défaut).
+fn known_filter(id: &str) -> Option<String> {
+    (id == GPU || RotationFilter::from_id(id).is_some()).then(|| id.to_owned())
+}
+
+/// Outils des groupes : une entrée illisible (outil inconnu d'une autre
+/// version) est ignorée sans perdre les autres.
+fn tool_groups(v: &Value) -> BTreeMap<String, Tool> {
+    let Some(map) = v.as_object() else { return BTreeMap::new() };
+    map.iter().filter_map(|(id, t)| Some((id.clone(), serde_json::from_value(t.clone()).ok()?))).collect()
 }
 
 /// Lit un champ, ou `None` s'il manque ou n'a pas le bon type.
@@ -60,7 +145,99 @@ impl Settings {
         s.calibration_unit = field::<String>(&obj, "calibration_unit").map(|u| u.trim().to_owned()).filter(|u| !u.is_empty());
         s.decimals = field::<u8>(&obj, "decimals").filter(|&d| d <= MAX_DECIMALS);
         s.line_width = field::<f32>(&obj, "line_width").filter(|w| (MIN_LINE_WIDTH..=MAX_LINE_WIDTH).contains(w));
+        s.language = field::<String>(&obj, "language").and_then(|t| known_language(&t));
+        s.rotation_filter = field::<String>(&obj, "rotation_filter").and_then(|t| known_filter(&t));
+        // Chaque préréglage est lu à part : un seul abîmé ne fait pas perdre les autres.
+        s.scale_presets = obj.get("scale_presets").filter(|v| v.is_object()).map(|v| meteroscope_io::scale_presets_from_json(&v.to_string()));
+        s.tool_groups = obj.get("tool_groups").filter(|v| v.is_object()).map(tool_groups);
+        s.reticle = field::<String>(&obj, "reticle").filter(|t| Reticle::from_id(t).is_some());
+        s.camera = field::<String>(&obj, "camera").map(|c| c.trim().to_owned()).filter(|c| !c.is_empty());
+        s.profile = field::<ProfileParams>(&obj, "profile").map(|p| ProfileParams { pick: None, ..p });
         s
+    }
+
+    // ---------- réglages repris des anciens fichiers ----------
+
+    /// Filtre de redressement choisi (`None` : rotation par la carte
+    /// graphique). Sans préférence enregistrée : le filtre par défaut.
+    pub fn filter(&self) -> Option<RotationFilter> {
+        match self.rotation_filter.as_deref() {
+            Some(GPU) => None,
+            Some(id) => Some(RotationFilter::from_id(id).unwrap_or_default()),
+            None => Some(RotationFilter::default()),
+        }
+    }
+
+    pub fn set_filter(&mut self, filter: Option<RotationFilter>) {
+        if filter == self.filter() {
+            return;
+        }
+        self.set(|s| &mut s.rotation_filter, Some(filter.map_or(GPU, RotationFilter::id).to_owned()));
+    }
+
+    pub fn scale_presets(&self) -> ScalePresets {
+        self.scale_presets.clone().unwrap_or_default()
+    }
+
+    pub fn set_scale_presets(&mut self, presets: &ScalePresets) {
+        self.set(|s| &mut s.scale_presets, Some(presets.clone()));
+    }
+
+    pub fn group_tools(&self) -> GroupTools {
+        self.tool_groups.iter().flatten().map(|(id, t)| (id.clone(), *t)).collect()
+    }
+
+    pub fn set_group_tools(&mut self, memory: &GroupTools) {
+        self.set(|s| &mut s.tool_groups, Some(memory.entries().map(|(id, t)| (id.to_owned(), t)).collect()));
+    }
+
+    pub fn reticle(&self) -> Reticle {
+        self.reticle.as_deref().and_then(Reticle::from_id).unwrap_or_default()
+    }
+
+    pub fn set_reticle(&mut self, r: Reticle) {
+        if r == self.reticle() {
+            return;
+        }
+        self.set(|s| &mut s.reticle, Some(r.id().to_owned()));
+    }
+
+    /// Retient la caméra qui vient de servir à capturer.
+    pub fn set_camera(&mut self, name: &str) {
+        self.set(|s| &mut s.camera, Some(name.to_owned()));
+    }
+
+    /// Langue imposée (`None` : celle du système).
+    pub fn set_language(&mut self, tag: Option<&str>) {
+        self.set(|s| &mut s.language, tag.map(str::to_owned));
+    }
+
+    /// Réglages donnés aux nouveaux profils d'intensité.
+    pub fn profile(&self) -> ProfileParams {
+        self.profile.clone().unwrap_or_default()
+    }
+
+    /// Retient les réglages du profil. `commit` : faux pendant le glissement
+    /// d'un curseur, où la valeur change à chaque image ; le fichier n'est
+    /// écrit qu'une fois le geste terminé.
+    pub fn set_profile(&mut self, params: &ProfileParams, commit: bool) {
+        // Le choix manuel des bords est propre à une mesure.
+        let params = ProfileParams { pick: None, ..params.clone() };
+        if params != self.profile() {
+            self.profile = Some(params);
+            self.pending = true;
+        }
+        if commit && std::mem::take(&mut self.pending) {
+            self.save();
+        }
+    }
+
+    /// Change un réglage et enregistre, seulement s'il a changé.
+    fn set<T: PartialEq>(&mut self, field: impl Fn(&mut Self) -> &mut T, value: T) {
+        if *field(self) != value {
+            *field(self) = value;
+            self.save();
+        }
     }
 
     /// Épaisseur de base des traits à appliquer au canevas.
@@ -73,8 +250,25 @@ impl Settings {
         serde_json::to_string_pretty(self)
     }
 
+    /// Lit `file`, où les réglages s'enregistreront ensuite.
     pub fn load_from(file: &Path) -> Self {
-        std::fs::read_to_string(file).map(|t| Self::parse(&t)).unwrap_or_default()
+        let mut s = std::fs::read_to_string(file).map(|t| Self::parse(&t)).unwrap_or_default();
+        s.file = Some(file.to_owned());
+        s
+    }
+
+    /// Réglages du dossier `dir`. Les anciens fichiers de préférences qui
+    /// s'y trouvent sont repris dans `settings.json`, puis supprimés une fois
+    /// celui-ci écrit (s'il ne peut pas l'être, ils restent pour la fois suivante).
+    pub fn load_dir(dir: &Path) -> Self {
+        let mut s = Self::load_from(&dir.join(FILE_NAME));
+        let legacy = migrate_legacy(dir, &mut s);
+        if !legacy.is_empty() && s.file.as_deref().is_some_and(|f| s.save_to(f).is_ok()) {
+            for f in legacy {
+                let _ = std::fs::remove_file(f);
+            }
+        }
+        s
     }
 
     /// Écrit dans un fichier voisin puis le renomme : une coupure ne laisse pas un fichier tronqué.
@@ -89,16 +283,17 @@ impl Settings {
         std::fs::rename(&tmp, file)
     }
 
-    /// Réglages du dossier de configuration de l'utilisateur.
+    /// Réglages du dossier de configuration de l'utilisateur. Appelé une
+    /// seule fois, au lancement (`main`) : rien d'autre n'y donne accès.
     pub fn load() -> Self {
-        settings_file().map(|f| Self::load_from(&f)).unwrap_or_default()
+        config_dir().map(|d| Self::load_dir(&d)).unwrap_or_default()
     }
 
-    /// Enregistre dans le dossier de configuration (les erreurs sont ignorées :
-    /// un réglage perdu n'empêche pas de travailler).
+    /// Enregistre dans le fichier d'où viennent ces réglages (les erreurs
+    /// sont ignorées : un réglage perdu n'empêche pas de travailler).
     pub fn save(&self) {
-        if let Some(f) = settings_file() {
-            let _ = self.save_to(&f);
+        if let Some(f) = &self.file {
+            let _ = self.save_to(f);
         }
     }
 
@@ -321,24 +516,159 @@ mod tests {
         assert_eq!((s.recent.len(), s.recent[0].as_path()), (MAX_RECENT, Path::new("/f0")));
     }
 
+    /// Réglages attendus après lecture de `file` (ils retiennent d'où ils viennent).
+    fn at(file: &Path, s: Settings) -> Settings {
+        Settings { file: Some(file.to_owned()), ..s }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::path::absolute(Path::new(env!("CARGO_MANIFEST_DIR")).join("target-tests").join(name)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn aller_retour_fichier() {
         // Dossier de test propre, jamais le vrai dossier de configuration.
-        let dir = std::env::temp_dir().join(format!("meteroscope-settings-test-{}", std::process::id()));
+        let dir = scratch("settings-aller-retour");
         let file = dir.join("sous-dossier").join("settings.json");
-        assert_eq!(Settings::load_from(&file), Settings::default(), "fichier absent");
-        let s = Settings {
+        assert_eq!(Settings::load_from(&file), at(&file, Settings::default()), "fichier absent");
+        let mut groups = GroupTools::default();
+        groups.remember(Tool::Draw(meteroscope_core::ShapeKind::Arc));
+        let mut presets = ScalePresets { keep_scale: true, ..Default::default() };
+        let mut cal = meteroscope_core::Calibration::default();
+        assert!(cal.set_from_reference(100.0, 1.0, "mm"));
+        presets.save("objectif ×10", cal.scale.as_ref().unwrap()).unwrap();
+        let mut s = Settings {
             recent: vec![p("/photos/été.jpg"), p("/photos/pièce.meteroscope")],
             last_dir: Some(p("/photos")),
             calibration_unit: Some("µm".to_owned()),
             decimals: Some(0),
             line_width: Some(3.5),
+            camera: Some("Microscope USB".to_owned()),
+            ..Default::default()
         };
+        s.set_language(Some("ja"));
+        s.set_filter(None);
+        s.set_reticle(Reticle::Grid);
+        s.set_group_tools(&groups);
+        s.set_scale_presets(&presets);
+        s.set_profile(&ProfileParams { band: 9.0, linear: false, pick: Some([1.0, 2.0]), ..Default::default() }, true);
         s.save_to(&file).unwrap();
-        assert_eq!(Settings::load_from(&file), s);
+        let back = Settings::load_from(&file);
+        assert_eq!(back, at(&file, s));
+        assert_eq!((back.filter(), back.reticle(), back.language.as_deref()), (None, Reticle::Grid, Some("ja")));
+        assert_eq!((back.group_tools(), back.scale_presets()), (groups, presets));
+        // Le choix manuel des bords d'un profil n'est pas un réglage par défaut.
+        assert_eq!(back.profile(), ProfileParams { band: 9.0, linear: false, ..Default::default() });
         assert!(!file.with_extension("json.tmp").exists());
         std::fs::write(&file, "\0\0 abîmé").unwrap();
-        assert_eq!(Settings::load_from(&file), Settings::default(), "fichier corrompu");
+        assert_eq!(Settings::load_from(&file), at(&file, Settings::default()), "fichier corrompu");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Des réglages sans fichier (ceux des tests) n'écrivent nulle part ;
+    /// ceux d'un fichier s'y enregistrent à chaque changement, pas autrement.
+    #[test]
+    fn enregistrement_seulement_dans_son_fichier() {
+        let mut s = Settings::default();
+        s.set_reticle(Reticle::Cross);
+        s.add_recent(Path::new("/nulle/part.png"));
+        assert!(s.file.is_none());
+        let dir = scratch("settings-fichier");
+        let file = dir.join("settings.json");
+        let mut s = Settings::load_from(&file);
+        s.set_reticle(Reticle::Off);
+        assert!(!file.exists(), "réglage inchangé (valeur par défaut déjà retenue ?) : écrit quand même");
+        s.set_reticle(Reticle::Circles);
+        assert_eq!(Settings::load_from(&file).reticle(), Reticle::Circles);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn valeurs_par_defaut_et_valeurs_inconnues() {
+        let s = Settings::default();
+        assert_eq!((s.filter(), s.reticle()), (Some(RotationFilter::default()), Reticle::Off));
+        assert_eq!((s.scale_presets(), s.group_tools(), s.profile()), (ScalePresets::default(), GroupTools::default(), ProfileParams::default()));
+        // Valeurs d'une autre version : écartées une à une.
+        let s = Settings::parse(
+            r#"{"language": "tlh", "rotation_filter": "inconnu", "reticle": "?", "camera": "  ", "profile": 3,
+                "tool_groups": {"lines": {"Draw": "Parallel"}, "circles": {"Draw": "Inconnu"}}, "scale_presets": []}"#,
+        );
+        assert_eq!((s.language.clone(), s.filter(), s.reticle(), s.camera.clone()), (None, Some(RotationFilter::default()), Reticle::Off, None));
+        assert_eq!(s.group_tools().entries().collect::<Vec<_>>(), [("lines", Tool::Draw(meteroscope_core::ShapeKind::Parallel))]);
+        assert_eq!((s.scale_presets(), s.profile()), (ScalePresets::default(), ProfileParams::default()));
+        assert_eq!(Settings::parse(r#"{"rotation_filter": "gpu"}"#).filter(), None);
+    }
+
+    /// Les six anciens fichiers sont repris dans `settings.json`, puis supprimés.
+    #[test]
+    fn migration_des_anciens_fichiers() {
+        let dir = scratch("settings-migration");
+        std::fs::write(dir.join("settings.json"), r#"{"decimals": 2, "recent": ["/a.png"]}"#).unwrap();
+        std::fs::write(dir.join("language"), "ja\n").unwrap();
+        std::fs::write(dir.join("rotation_filter"), "gpu").unwrap();
+        std::fs::write(dir.join("reticle"), "circles").unwrap();
+        std::fs::write(dir.join("camera"), "Microscope USB\n").unwrap();
+        std::fs::write(dir.join("tool_groups.json"), r#"{"lines": {"Draw": "Parallel"}}"#).unwrap();
+        let mut presets = ScalePresets { keep_scale: true, ..Default::default() };
+        let mut cal = meteroscope_core::Calibration::default();
+        assert!(cal.set_from_reference(100.0, 1.0, "mm"));
+        presets.save("objectif ×10", cal.scale.as_ref().unwrap()).unwrap();
+        std::fs::write(dir.join("scale_presets.json"), meteroscope_io::scale_presets_to_json(&presets)).unwrap();
+        // La fenêtre, tenue par eframe, n'est pas concernée.
+        std::fs::write(dir.join("window.ron"), "()").unwrap();
+
+        let s = Settings::load_dir(&dir);
+        assert_eq!((s.decimals, s.recent.clone()), (Some(2), vec![p("/a.png")]), "réglages existants gardés");
+        assert_eq!((s.language.as_deref(), s.filter(), s.reticle(), s.camera.as_deref()), (Some("ja"), None, Reticle::Circles, Some("Microscope USB")));
+        assert_eq!(s.scale_presets(), presets);
+        assert_eq!(s.group_tools().entries().collect::<Vec<_>>(), [("lines", Tool::Draw(meteroscope_core::ShapeKind::Parallel))]);
+        let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["settings.json", "window.ron"], "anciens fichiers supprimés");
+        // Tout est dans le seul fichier : une relecture donne la même chose.
+        assert_eq!(Settings::load_dir(&dir), s);
+
+        // Un réglage déjà dans `settings.json` l'emporte sur un ancien fichier
+        // réapparu (ancienne version relancée entre-temps), qui est supprimé.
+        std::fs::write(dir.join("language"), "de").unwrap();
+        std::fs::write(dir.join("reticle"), "n'importe quoi").unwrap();
+        let again = Settings::load_dir(&dir);
+        assert_eq!((again.language.as_deref(), again.reticle()), (Some("ja"), Reticle::Circles));
+        assert!(!dir.join("language").exists() && !dir.join("reticle").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Pendant le glissement d'un curseur du profil, la valeur suit mais le
+    /// fichier n'est écrit qu'au relâchement.
+    #[test]
+    fn profil_ecrit_au_relachement() {
+        let dir = scratch("settings-profil");
+        let file = dir.join("settings.json");
+        let mut s = Settings::load_from(&file);
+        for band in [4.0, 5.0, 6.0] {
+            s.set_profile(&ProfileParams { band, ..Default::default() }, false);
+            assert_eq!(s.profile().band, band);
+        }
+        assert!(!file.exists(), "rien d'écrit pendant le geste");
+        s.set_profile(&ProfileParams { band: 6.0, ..Default::default() }, true);
+        assert_eq!(Settings::load_from(&file).profile().band, 6.0);
+        // Sans changement, pas de réécriture.
+        std::fs::remove_file(&file).unwrap();
+        s.set_profile(&ProfileParams { band: 6.0, ..Default::default() }, true);
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Dossier neuf : rien n'est créé tant qu'aucun réglage ne change.
+    #[test]
+    fn dossier_neuf() {
+        let dir = scratch("settings-neuf");
+        let s = Settings::load_dir(&dir.join("absent"));
+        assert_eq!(s.language, None);
+        assert!(!dir.join("absent").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -357,12 +687,12 @@ mod tests {
         assert!(s.to_json().is_ok());
 
         // Des réglages non enregistrables ne remplacent pas le fichier existant.
-        let dir = std::env::temp_dir().join(format!("meteroscope-settings-utf8-{}", std::process::id()));
+        let dir = scratch("settings-utf8");
         let file = dir.join("settings.json");
         s.save_to(&file).unwrap();
         let bad = Settings { last_dir: Some(bad_dir), ..s.clone() };
         assert!(bad.save_to(&file).is_err());
-        assert_eq!(Settings::load_from(&file), s);
+        assert_eq!(Settings::load_from(&file), at(&file, s));
         assert!(!file.with_extension("json.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

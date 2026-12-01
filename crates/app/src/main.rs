@@ -5,12 +5,14 @@ mod app;
 mod camera_view;
 mod clipboard;
 mod detect_view;
+mod help;
 mod history;
 mod language;
-mod prefs;
 mod profile_view;
 mod reticle;
+mod session;
 mod settings;
+mod shortcuts;
 mod thumbs;
 
 /// Icône de la fenêtre et de la barre des tâches.
@@ -20,7 +22,9 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
-    language::init();
+    // Les réglages d'abord : la langue en fait partie, et sert dès le premier texte.
+    let settings = settings::Settings::load();
+    language::init(&settings);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("MeterOscope")
@@ -34,5 +38,5 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     let initial = std::env::args_os().nth(1).map(std::path::PathBuf::from);
-    eframe::run_native("MeterOscope", options, Box::new(move |cc| Ok(Box::new(app::MeterOscopeApp::new(cc, initial)))))
+    eframe::run_native("MeterOscope", options, Box::new(move |cc| Ok(Box::new(app::MeterOscopeApp::new(cc, initial, settings)))))
 }

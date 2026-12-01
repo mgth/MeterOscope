@@ -25,6 +25,16 @@ pub struct ProfileView {
 }
 
 impl ProfileView {
+    /// Vue dont les nouveaux profils reprennent `defaults` (réglages retenus).
+    pub fn with_defaults(defaults: ProfileParams) -> Self {
+        Self { cache: HashMap::new(), defaults }
+    }
+
+    /// Réglages donnés aux nouveaux profils, à retenir d'un lancement à l'autre.
+    pub fn defaults(&self) -> &ProfileParams {
+        &self.defaults
+    }
+
     /// L'image a changé (nouvelle image, quart de tour, miroir) : tout est à recalculer.
     pub fn invalidate(&mut self) {
         self.cache.clear();
