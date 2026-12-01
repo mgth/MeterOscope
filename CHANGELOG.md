@@ -43,6 +43,11 @@
 **Caméra**
 - Toutes les mesures fonctionnent sur le flux en direct ; pause, réticule gradué, capture qui garde
   l'échelle et les mesures. Les mesures suivent un changement de résolution.
+- Réglages de la caméra (bouton Réglages) : exposition, gain, mise au point et balance des blancs,
+  chacun en automatique ou en manuel, netteté, luminosité, contraste… seulement ceux que la caméra
+  propose, appliqués en direct. Retenus pour chaque caméra et réappliqués à l'ouverture du flux ;
+  « Valeurs par défaut » revient aux valeurs d'usine. Sous Windows et macOS, un réglage que la
+  caméra tient en automatique est affiché grisé (bascule auto/manuel non disponible).
 
 **Fichiers et exports**
 - Coller une image ou un fichier avec Ctrl+V ; copier l'image annotée dans le presse-papiers.

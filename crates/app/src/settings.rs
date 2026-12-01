@@ -2,7 +2,8 @@
 //! `settings.json` du dossier de configuration : fichiers récents, dernier
 //! dossier, unité d'échelle, décimales, épaisseur des traits, langue, filtre
 //! de redressement, préréglages d'échelle, outils des groupes de la palette,
-//! réticule, caméra, réglages par défaut du profil d'intensité.
+//! réticule, caméra, réglages de chaque caméra (exposition, gain…),
+//! réglages par défaut du profil d'intensité.
 //!
 //! Lecture tolérante (fichier absent ou abîmé : valeurs par défaut, champ par
 //! champ). Seul ce module lit et écrit le dossier de configuration (la
@@ -60,6 +61,10 @@ pub struct Settings {
     reticle: Option<String>,
     /// Dernière caméra qui a servi à capturer.
     pub camera: Option<String>,
+    /// Réglages de chaque caméra (nom de la caméra → identifiant du réglage
+    /// → valeur) : seulement ceux que l'utilisateur a changés, réappliqués à
+    /// l'ouverture du flux.
+    camera_controls: Option<BTreeMap<String, BTreeMap<String, i64>>>,
     /// Réglages donnés aux nouveaux profils d'intensité : les derniers choisis.
     pub profile: Option<ProfileParams>,
     /// Fichier où ces réglages s'enregistrent (`None` : nulle part).
@@ -128,6 +133,18 @@ fn tool_groups(v: &Value) -> BTreeMap<String, Tool> {
     map.iter().filter_map(|(id, t)| Some((id.clone(), serde_json::from_value(t.clone()).ok()?))).collect()
 }
 
+/// Réglages des caméras : une entrée illisible est ignorée sans perdre les autres.
+fn camera_controls(v: &Value) -> BTreeMap<String, BTreeMap<String, i64>> {
+    let Some(cams) = v.as_object() else { return BTreeMap::new() };
+    cams.iter()
+        .filter_map(|(cam, ctrls)| {
+            let ctrls: BTreeMap<String, i64> =
+                ctrls.as_object()?.iter().filter_map(|(id, v)| Some((id.clone(), v.as_i64()?))).collect();
+            (!ctrls.is_empty()).then(|| (cam.clone(), ctrls))
+        })
+        .collect()
+}
+
 /// Lit un champ, ou `None` s'il manque ou n'a pas le bon type.
 fn field<T: serde::de::DeserializeOwned>(obj: &Value, key: &str) -> Option<T> {
     serde_json::from_value(obj.get(key)?.clone()).ok()
@@ -152,6 +169,7 @@ impl Settings {
         s.tool_groups = obj.get("tool_groups").filter(|v| v.is_object()).map(tool_groups);
         s.reticle = field::<String>(&obj, "reticle").filter(|t| Reticle::from_id(t).is_some());
         s.camera = field::<String>(&obj, "camera").map(|c| c.trim().to_owned()).filter(|c| !c.is_empty());
+        s.camera_controls = obj.get("camera_controls").map(camera_controls).filter(|m| !m.is_empty());
         s.profile = field::<ProfileParams>(&obj, "profile").map(|p| ProfileParams { pick: None, ..p });
         s
     }
@@ -205,6 +223,36 @@ impl Settings {
     /// Retient la caméra qui vient de servir à capturer.
     pub fn set_camera(&mut self, name: &str) {
         self.set(|s| &mut s.camera, Some(name.to_owned()));
+    }
+
+    /// Réglages retenus pour la caméra `camera` (identifiant → valeur).
+    pub fn camera_controls(&self, camera: &str) -> Vec<(String, i64)> {
+        let saved = self.camera_controls.as_ref().and_then(|m| m.get(camera));
+        saved.into_iter().flatten().map(|(id, v)| (id.clone(), *v)).collect()
+    }
+
+    /// Retient un réglage de caméra. `commit` : faux pendant le glissement
+    /// d'un curseur ; le fichier n'est écrit qu'une fois le geste terminé.
+    pub fn set_camera_control(&mut self, camera: &str, id: &str, value: i64, commit: bool) {
+        let map = self.camera_controls.get_or_insert_default().entry(camera.to_owned()).or_default();
+        if map.insert(id.to_owned(), value) != Some(value) {
+            self.pending = true;
+        }
+        if commit && std::mem::take(&mut self.pending) {
+            self.save();
+        }
+    }
+
+    /// Oublie les réglages de la caméra (retour aux valeurs par défaut).
+    pub fn clear_camera_controls(&mut self, camera: &str) {
+        let Some(map) = &mut self.camera_controls else { return };
+        if map.remove(camera).is_some() {
+            if map.is_empty() {
+                self.camera_controls = None;
+            }
+            self.pending = false;
+            self.save();
+        }
     }
 
     /// Langue imposée (`None` : celle du système).
@@ -659,6 +707,33 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         s.set_profile(&ProfileParams { band: 6.0, ..Default::default() }, true);
         assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Réglages de caméra : retenus par caméra, écrits au relâchement du
+    /// curseur, oubliés par « valeurs par défaut », lus avec tolérance.
+    #[test]
+    fn reglages_par_camera() {
+        let dir = scratch("settings-camera");
+        let file = dir.join("settings.json");
+        let mut s = Settings::load_from(&file);
+        s.set_camera_control("C920", "exposure_auto", 0, true);
+        for v in [100, 150, 200] {
+            s.set_camera_control("C920", "exposure", v, false);
+        }
+        assert_eq!(Settings::load_from(&file).camera_controls("C920"), [("exposure_auto".to_owned(), 0)], "rien d'écrit pendant le geste");
+        s.set_camera_control("C920", "exposure", 200, true);
+        s.set_camera_control("Microscope USB", "gain", 3, true);
+        let back = Settings::load_from(&file);
+        assert_eq!(back.camera_controls("C920"), [("exposure".to_owned(), 200), ("exposure_auto".to_owned(), 0)]);
+        assert_eq!(back.camera_controls("Microscope USB"), [("gain".to_owned(), 3)]);
+        assert!(back.camera_controls("Autre").is_empty());
+        s.clear_camera_controls("C920");
+        assert!(Settings::load_from(&file).camera_controls("C920").is_empty());
+        s.clear_camera_controls("Microscope USB");
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("camera_controls\": {"));
+        let t = Settings::parse(r#"{"camera_controls": {"a": {"gain": 2, "x": "?"}, "b": 3, "c": {}}}"#);
+        assert_eq!((t.camera_controls("a"), t.camera_controls("b")), (vec![("gain".to_owned(), 2)], vec![]));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

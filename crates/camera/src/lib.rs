@@ -15,7 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+mod controls;
 mod decode;
+
+pub use controls::{CameraControl, ControlKind};
 
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
@@ -168,6 +171,12 @@ pub(crate) struct Shared {
     mode: Mutex<Option<VideoMode>>,
     /// Cadence mesurée (bits d'un f32), 0 tant qu'inconnue.
     fps_bits: AtomicU32,
+    /// Réglages de la caméra, tels que relus par le fil de capture.
+    controls: Mutex<Vec<CameraControl>>,
+    /// Demandes de réglage en attente du fil de capture.
+    requests: Mutex<Vec<controls::Request>>,
+    /// Dernière écriture de réglage refusée par la caméra.
+    control_error: Mutex<Option<String>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -183,6 +192,7 @@ pub(crate) struct Publisher {
     spare: Option<Vec<u8>>,
     last: Option<Instant>,
     fps: f32,
+    controls: controls::Service,
     /// Fermé quand le fil se termine (permet un arrêt borné dans le temps).
     _alive: Sender<()>,
 }
@@ -194,6 +204,25 @@ impl Publisher {
 
     pub(crate) fn set_mode(&self, mode: VideoMode) {
         *lock(&self.shared.mode) = Some(mode);
+    }
+
+    /// Applique les réglages demandés et relit ceux de la caméra (à appeler
+    /// entre deux images). Ne fait jamais échouer le flux.
+    pub(crate) fn service_controls(&mut self, driver: &mut dyn controls::Driver) {
+        let requests = std::mem::take(&mut *lock(&self.shared.requests));
+        let current = lock(&self.shared.controls).clone();
+        let done = catch_unwind(AssertUnwindSafe(|| self.controls.run(driver, requests, &current)));
+        match done {
+            Ok(Some((list, error))) => {
+                *lock(&self.shared.controls) = list;
+                if let Some(e) = error {
+                    *lock(&self.shared.control_error) = e;
+                }
+            }
+            Ok(None) => {}
+            // Pilote en faute sur un réglage : on n'y touche plus, le flux continue.
+            Err(_) => *lock(&self.shared.control_error) = Some(tr!("camera.controls_failed").into()),
+        }
     }
 
     pub(crate) fn fail(&self, msg: impl Into<String>) {
@@ -297,6 +326,7 @@ impl CameraStream {
             spare: None,
             last: None,
             fps: 0.0,
+            controls: controls::Service::default(),
             _alive: tx,
         };
         let thread = catch_unwind(AssertUnwindSafe(|| backend::start(device, wanted, publisher)))
@@ -335,6 +365,43 @@ impl CameraStream {
     pub fn measured_fps(&self) -> Option<f32> {
         let f = f32::from_bits(self.shared.fps_bits.load(Ordering::Relaxed));
         (f > 0.0).then_some(f)
+    }
+
+    /// Réglages proposés par la caméra, avec leur valeur courante (vide tant
+    /// que le fil de capture ne les a pas lus, ou si la caméra n'en a pas).
+    pub fn controls(&self) -> Vec<CameraControl> {
+        lock(&self.shared.controls).clone()
+    }
+
+    /// Demande un réglage ; il est appliqué par le fil de capture avant
+    /// l'image suivante. Un réglage inconnu ou une valeur hors plage sont
+    /// ignorés.
+    pub fn set_control(&self, id: &str, value: i64) {
+        self.set_controls([(id.to_owned(), value)]);
+    }
+
+    /// Demande plusieurs réglages (p. ex. ceux retenus pour cette caméra) ;
+    /// les cases « automatique » sont appliquées en premier.
+    pub fn set_controls(&self, values: impl IntoIterator<Item = (String, i64)>) {
+        let mut q = lock(&self.shared.requests);
+        for (id, v) in values {
+            // Pendant un glissement, seule la dernière valeur compte.
+            q.retain(|r| !matches!(r, controls::Request::Set(i, _) if *i == id));
+            q.push(controls::Request::Set(id, v));
+        }
+    }
+
+    /// Remet tous les réglages de la caméra à leur valeur par défaut.
+    pub fn reset_controls(&self) {
+        let mut q = lock(&self.shared.requests);
+        q.clear();
+        q.push(controls::Request::Reset);
+    }
+
+    /// Dernière écriture de réglage refusée par la caméra (effacée par une
+    /// écriture réussie).
+    pub fn control_error(&self) -> Option<String> {
+        lock(&self.shared.control_error).clone()
     }
 }
 

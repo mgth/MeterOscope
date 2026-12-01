@@ -7,8 +7,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use nokhwa::Camera;
-use nokhwa::utils::{ApiBackend, CameraFormat, CameraIndex, FrameFormat, RequestedFormat, RequestedFormatType};
+use nokhwa::utils::{
+    ApiBackend, CameraFormat, CameraIndex, ControlValueDescription, ControlValueSetter, FrameFormat, KnownCameraControl,
+    KnownCameraControlFlag, RequestedFormat, RequestedFormatType,
+};
 
+use crate::controls::{CameraControl, ControlKind, Driver};
 use crate::{CameraError, DeviceInfo, PixelFormat, Publisher, VideoMode, rank_modes, spawn_capture};
 
 const ALL_FORMATS: &[FrameFormat] = &[
@@ -139,6 +143,7 @@ pub(crate) fn start(
         let mut last_frame = Instant::now();
         let mut errors = 0u32;
         while !p.should_stop() {
+            p.service_controls(&mut NokhwaControls { cam: &mut cam });
             match cam.frame() {
                 Ok(buf) => {
                     last_frame = Instant::now();
@@ -177,5 +182,88 @@ pub(crate) fn start(
             shared.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             Err(CameraError::Open(tr!("camera.not_responding").into()))
         }
+    }
+}
+
+// ---------- réglages ----------
+
+/// Réglages connus de nokhwa et leur identifiant stable.
+const KNOWN: &[(KnownCameraControl, &str)] = &[
+    (KnownCameraControl::Brightness, "brightness"),
+    (KnownCameraControl::Contrast, "contrast"),
+    (KnownCameraControl::Hue, "hue"),
+    (KnownCameraControl::Saturation, "saturation"),
+    (KnownCameraControl::Sharpness, "sharpness"),
+    (KnownCameraControl::Gamma, "gamma"),
+    (KnownCameraControl::WhiteBalance, "white_balance"),
+    (KnownCameraControl::BacklightComp, "backlight"),
+    (KnownCameraControl::Gain, "gain"),
+    (KnownCameraControl::Pan, "pan"),
+    (KnownCameraControl::Tilt, "tilt"),
+    (KnownCameraControl::Zoom, "zoom"),
+    (KnownCameraControl::Exposure, "exposure"),
+    (KnownCameraControl::Iris, "iris"),
+    (KnownCameraControl::Focus, "focus"),
+];
+
+fn control_id(c: KnownCameraControl) -> String {
+    match c {
+        KnownCameraControl::Other(n) => format!("other-{n:x}"),
+        c => KNOWN.iter().find(|(k, _)| *k == c).map_or_else(|| format!("{c:?}"), |(_, id)| (*id).to_owned()),
+    }
+}
+
+fn known_control(id: &str) -> Option<KnownCameraControl> {
+    if let Some(hex) = id.strip_prefix("other-") {
+        return u128::from_str_radix(hex, 16).ok().map(KnownCameraControl::Other);
+    }
+    KNOWN.iter().find(|(_, k)| *k == id).map(|(c, _)| *c)
+}
+
+/// Réglages par nokhwa. Media Foundation ne permet pas, par nokhwa, de
+/// basculer un réglage entre automatique et manuel : un réglage que la
+/// caméra tient en automatique est montré grisé.
+struct NokhwaControls<'a> {
+    cam: &'a mut Camera,
+}
+
+impl Driver for NokhwaControls<'_> {
+    fn query(&mut self) -> Vec<CameraControl> {
+        let Ok(list) = self.cam.camera_controls() else { return Vec::new() };
+        list.into_iter()
+            .filter_map(|c| {
+                let flags = c.flag();
+                if flags.iter().any(|f| matches!(f, KnownCameraControlFlag::ReadOnly | KnownCameraControlFlag::WriteOnly)) {
+                    return None;
+                }
+                let (kind, value, default) = match *c.description() {
+                    ControlValueDescription::IntegerRange { min, max, value, step, default } if max > min => {
+                        (ControlKind::Range { min, max, step: step.max(1) }, value, default)
+                    }
+                    ControlValueDescription::Boolean { value, default } => (ControlKind::Bool, value as i64, default as i64),
+                    _ => return None,
+                };
+                let inactive = !c.active()
+                    || flags.iter().any(|f| matches!(f, KnownCameraControlFlag::Automatic | KnownCameraControlFlag::Disabled));
+                Some(CameraControl {
+                    id: control_id(c.control()),
+                    name: c.name().to_owned(),
+                    kind,
+                    value,
+                    default,
+                    inactive,
+                    governs: Vec::new(),
+                })
+            })
+            .collect()
+    }
+
+    fn write(&mut self, control: &CameraControl, value: i64) -> Result<(), String> {
+        let Some(id) = known_control(&control.id) else { return Ok(()) };
+        let setter = match control.kind {
+            ControlKind::Bool => ControlValueSetter::Boolean(value != 0),
+            _ => ControlValueSetter::Integer(value),
+        };
+        self.cam.set_camera_control(id, setter).map_err(|e| explain(&e))
     }
 }

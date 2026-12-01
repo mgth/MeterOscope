@@ -7,6 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use v4l::buffer::Type;
+use v4l::control::{Control as V4lControl, Flags as CtrlFlags, MenuItem, Type as CtrlType, Value as CtrlValue};
 use v4l::frameinterval::FrameIntervalEnum;
 use v4l::framesize::FrameSizeEnum;
 use v4l::io::mmap::Stream as MmapStream;
@@ -16,6 +17,7 @@ use v4l::video::Capture;
 use v4l::video::capture::Parameters;
 use v4l::{Format, FourCC, Fraction};
 
+use crate::controls::{CameraControl, ControlKind, Driver};
 use crate::{CameraError, DeviceInfo, PixelFormat, Publisher, VideoMode, rank_modes, spawn_capture};
 
 /// Délai d'attente d'une image : borne le temps de réaction à l'arrêt.
@@ -242,9 +244,10 @@ enum Outcome {
 /// Fil de capture : enchaîne les modes de repli si le premier ne démarre pas.
 fn capture(p: &mut Publisher, dev: Device, first: Configured, mut fallback: Vec<(VideoMode, Fraction)>) {
     let mut cur = first;
+    let mut controls = V4lControls { dev: &dev, conv: Vec::new() };
     loop {
         // `run` consomme le flux : ses tampons sont libérés avant tout repli.
-        let mut err = match run(p, cur) {
+        let mut err = match run(p, cur, &mut controls) {
             Outcome::Finished => return,
             Outcome::NoBandwidth(e) => explain(&e),
             Outcome::Undecodable(format, e) => {
@@ -273,7 +276,7 @@ fn capture(p: &mut Publisher, dev: Device, first: Configured, mut fallback: Vec<
     }
 }
 
-fn run(p: &mut Publisher, mut cur: Configured) -> Outcome {
+fn run(p: &mut Publisher, mut cur: Configured, controls: &mut V4lControls) -> Outcome {
     let mut got_frame = false;
     let mut last_frame = Instant::now();
     let mut decode_errors = 0u32;
@@ -285,6 +288,7 @@ fn run(p: &mut Publisher, mut cur: Configured) -> Outcome {
         if p.should_stop() {
             return Outcome::Finished;
         }
+        p.service_controls(controls);
         let res = if dequeue_only {
             CaptureStream::dequeue(&mut cur.stream).map(|_| None)
         } else {
@@ -336,5 +340,154 @@ fn run(p: &mut Publisher, mut cur: Configured) -> Outcome {
                 return Outcome::Finished;
             }
         }
+    }
+}
+
+// ---------- réglages ----------
+
+/// Identifiants V4L2 des réglages connus (videodev2.h / v4l2-controls.h).
+const CIDS: &[(u32, &str)] = &[
+    (0x0098_0900, "brightness"),
+    (0x0098_0901, "contrast"),
+    (0x0098_0902, "saturation"),
+    (0x0098_0903, "hue"),
+    (0x0098_090c, "white_balance_auto"),
+    (0x0098_090e, "red_balance"),
+    (0x0098_090f, "blue_balance"),
+    (0x0098_0910, "gamma"),
+    (0x0098_0911, "exposure_basic"),
+    (0x0098_0912, "gain_auto"),
+    (0x0098_0913, "gain"),
+    (0x0098_0918, "power_line"),
+    (0x0098_0919, "hue_auto"),
+    (0x0098_091a, "white_balance"),
+    (0x0098_091b, "sharpness"),
+    (0x0098_091c, "backlight"),
+    (EXPOSURE_AUTO, "exposure_auto"),
+    (0x009a_0902, "exposure"),
+    (0x009a_0903, "exposure_dynamic_framerate"),
+    (0x009a_0908, "pan"),
+    (0x009a_0909, "tilt"),
+    (0x009a_090a, "focus"),
+    (0x009a_090c, "focus_auto"),
+    (0x009a_090d, "zoom"),
+    (0x009a_0911, "iris"),
+];
+
+/// V4L2_CID_EXPOSURE_AUTO : un menu (manuel, automatique, priorité
+/// d'ouverture, priorité d'obturation), présenté comme une case à cocher.
+const EXPOSURE_AUTO: u32 = 0x009a_0901;
+const EXPOSURE_MANUAL: i64 = 1;
+
+/// Comment une valeur de l'interface s'écrit vers le pilote.
+#[derive(Clone, Copy)]
+enum Conv {
+    Integer,
+    Boolean,
+    /// Case « exposition auto » : cochée = cette valeur du menu, décochée = manuel.
+    ExposureAuto { on: i64 },
+}
+
+/// Réglages d'un périphérique V4L2 ouvert (le même descripteur que le flux).
+struct V4lControls<'a> {
+    dev: &'a Device,
+    /// Identifiant affiché → (identifiant V4L2, conversion), de la dernière lecture.
+    conv: Vec<(String, u32, Conv)>,
+}
+
+fn control_id(cid: u32) -> String {
+    CIDS.iter().find(|(c, _)| *c == cid).map_or_else(|| format!("v4l2-{cid:#010x}"), |(_, id)| (*id).to_owned())
+}
+
+impl Driver for V4lControls<'_> {
+    fn query(&mut self) -> Vec<CameraControl> {
+        // Le crate `v4l` panique sur un type de réglage qu'il ne connaît pas.
+        let descs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dev.query_controls()));
+        let Ok(Ok(descs)) = descs else { return Vec::new() };
+        self.conv.clear();
+        let mut out = Vec::new();
+        for d in descs {
+            if d.flags.intersects(CtrlFlags::DISABLED | CtrlFlags::READ_ONLY | CtrlFlags::WRITE_ONLY) {
+                continue;
+            }
+            let Ok(cur) = self.dev.control(d.id) else { continue };
+            let value = match cur.value {
+                CtrlValue::Integer(v) => v,
+                CtrlValue::Boolean(b) => b as i64,
+                _ => continue,
+            };
+            let items = || -> Vec<(i64, String)> {
+                d.items
+                    .iter()
+                    .flatten()
+                    .map(|(i, item)| {
+                        (*i as i64, match item {
+                            MenuItem::Name(n) => n.clone(),
+                            MenuItem::Value(v) => v.to_string(),
+                        })
+                    })
+                    .collect()
+            };
+            let (kind, value, default, conv) = match d.typ {
+                CtrlType::Integer | CtrlType::Integer64 if d.maximum > d.minimum => (
+                    ControlKind::Range { min: d.minimum, max: d.maximum, step: (d.step as i64).max(1) },
+                    value,
+                    d.default,
+                    Conv::Integer,
+                ),
+                CtrlType::Boolean => (ControlKind::Bool, value, d.default, Conv::Boolean),
+                // Sans mode manuel, ce n'est pas une case « automatique » : un
+                // menu ordinaire (traité plus bas) sous un autre identifiant.
+                CtrlType::Menu if d.id == EXPOSURE_AUTO && items().iter().any(|(k, _)| *k == EXPOSURE_MANUAL) => {
+                    let items = items();
+                    // Automatique : la priorité d'ouverture (cadence fixe) si
+                    // la caméra la propose, sinon le premier mode non manuel.
+                    let Some(on) = [3, 0, 2]
+                        .into_iter()
+                        .find(|v| items.iter().any(|(k, _)| k == v))
+                    else {
+                        continue;
+                    };
+                    let auto = |v: i64| (v != EXPOSURE_MANUAL) as i64;
+                    (ControlKind::Bool, auto(value), auto(d.default), Conv::ExposureAuto { on })
+                }
+                CtrlType::Menu => {
+                    let items = items();
+                    if items.len() < 2 {
+                        continue;
+                    }
+                    (ControlKind::Menu(items), value, d.default, Conv::Integer)
+                }
+                // Boutons, chaînes, menus d'entiers, réglages composés : non proposés.
+                _ => continue,
+            };
+            let id = match conv {
+                Conv::Integer if d.id == EXPOSURE_AUTO => "exposure_mode".to_owned(),
+                _ => control_id(d.id),
+            };
+            self.conv.push((id.clone(), d.id, conv));
+            out.push(CameraControl {
+                id,
+                name: d.name.clone(),
+                kind,
+                value,
+                default,
+                inactive: d.flags.contains(CtrlFlags::INACTIVE),
+                governs: Vec::new(),
+            });
+        }
+        out
+    }
+
+    fn write(&mut self, control: &CameraControl, value: i64) -> Result<(), String> {
+        let Some(&(_, cid, conv)) = self.conv.iter().find(|(id, _, _)| *id == control.id) else {
+            return Ok(());
+        };
+        let value = match conv {
+            Conv::Integer => CtrlValue::Integer(value),
+            Conv::Boolean => CtrlValue::Boolean(value != 0),
+            Conv::ExposureAuto { on } => CtrlValue::Integer(if value != 0 { on } else { EXPOSURE_MANUAL }),
+        };
+        self.dev.set_control(V4lControl { id: cid, value }).map_err(|e| explain(&e))
     }
 }
