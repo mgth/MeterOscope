@@ -8,11 +8,11 @@
 //!   (clé [`SELECTION_KEY`], voir `meteroscope_panels::list`) ;
 //! - elle publie le décalage en pixels image d'une copie (Ctrl+D), qui doit
 //!   paraître décalée de quelques pixels écran quel que soit le zoom
-//!   (clé [`DUPLICATE_OFFSET_KEY`]) ;
-//! - après avoir déplacé des mesures entières, elle signale à la liste le
-//!   tableau de mesures touché (clé [`NUDGED_KEY`]) : la liste reconnaît
-//!   son document à des mesures restées identiques, et une sélection
-//!   multiple déplacée en bloc n'en a plus aucune.
+//!   (clé [`DUPLICATE_OFFSET_KEY`]).
+//!
+//! Poignée active et rafale sont liées au document par [`Document::uid`] :
+//! les ids de mesures et les révisions se recoupent d'une image de la série
+//! à l'autre.
 
 use crate::{Canvas, GestureKind, ROTATE_GAP, edit};
 use egui::{Event, Key, Ui};
@@ -23,8 +23,6 @@ use crate::view::Xf;
 pub const SELECTION_KEY: &str = "meteroscope_selection_publiee";
 /// Clé du décalage d'une copie en pixels image : `(dx, dy)`.
 pub const DUPLICATE_OFFSET_KEY: &str = "meteroscope_decalage_copie";
-/// Clé du déplacement au clavier : `(n° de passe, adresse du tableau des mesures)`.
-pub const NUDGED_KEY: &str = "meteroscope_deplacement_clavier";
 /// Décalage d'une copie à l'écran (pixels écran, vers le bas et la droite).
 pub const DUPLICATE_SCREEN_OFFSET: f32 = 12.0;
 /// Deux appuis de flèche plus espacés que ce délai (secondes) font deux pas
@@ -45,10 +43,9 @@ pub(crate) enum NudgeTarget {
 #[derive(Clone, Debug)]
 pub(crate) struct Burst {
     target: NudgeTarget,
-    /// Révision du document après le dernier déplacement, et son tableau de
-    /// mesures (un autre document peut avoir la même révision).
+    /// Document ([`Document::uid`]) et sa révision après le dernier déplacement.
+    doc: u64,
     revision: u64,
-    buf: usize,
     time: f64,
 }
 
@@ -77,12 +74,6 @@ pub(crate) fn arrow_delta(events: &[Event]) -> Option<(f64, f64)> {
     any.then_some(d)
 }
 
-/// Adresse du tableau des mesures de `doc` : distingue les documents d'une
-/// série (mêmes ids) tant qu'il n'est pas réalloué.
-pub(crate) fn buf_of(doc: &Document) -> usize {
-    doc.measurements.as_ptr() as usize
-}
-
 /// Sélection de la liste si elle a été publiée à cette frame et contient la
 /// mesure sélectionnée du document, sinon celle-ci seule.
 pub(crate) fn selection(ui: &Ui, doc: &Document) -> Vec<u64> {
@@ -103,11 +94,13 @@ pub(crate) fn keys_free(ui: &Ui) -> bool {
 }
 
 impl Canvas {
-    /// Oublie la poignée active si sa mesure n'est plus la sélection.
-    pub(crate) fn sync_active_handle(&mut self, doc: &Document, xf: Xf) {
+    /// Oublie la poignée active si sa mesure n'est plus la sélection, ou si
+    /// la sélection est devenue multiple (Ctrl+A, Ctrl+clic dans la liste).
+    pub(crate) fn sync_active_handle(&mut self, ui: &Ui, doc: &Document, xf: Xf) {
         let keep = self.active_handle.is_some_and(|(id, i)| {
-            self.active_buf == buf_of(doc)
+            self.active_doc == doc.uid()
                 && doc.selected == Some(id)
+                && selection(ui, doc).len() <= 1
                 && doc.get(id).is_some_and(|m| m.visible && i < edit::handles(&m.shape, xf.img_len(ROTATE_GAP)).len())
         });
         if !keep {
@@ -145,33 +138,46 @@ impl Canvas {
         if (dx, dy) == (0.0, 0.0) {
             return;
         }
-        let same = self
-            .burst
-            .as_ref()
-            .is_some_and(|b| {
-                b.target == target && b.revision == doc.revision() && b.buf == buf_of(doc) && time - b.time <= BURST_DELAY
-            });
-        if !same {
-            doc.checkpoint();
+        // Nouvelles formes d'abord : une poignée qui ne bouge pas (rotation
+        // d'un rectangle droit avec ↑, demi-axe projeté à zéro) ne pose ni
+        // point d'annulation ni modification.
+        let gap = xf.img_len(ROTATE_GAP);
+        let moved: Vec<(u64, meteroscope_core::Shape)> = match &target {
+            NudgeTarget::Handle(id, i) => doc
+                .get(*id)
+                .map(|m| {
+                    let mut s = m.shape.clone();
+                    let h = edit::handles(&s, gap)[*i];
+                    edit::set_handle(&mut s, *i, Pt::new(h.x + dx, h.y + dy));
+                    (*id, s)
+                })
+                .into_iter()
+                .collect(),
+            NudgeTarget::Bodies(ids) => ids
+                .iter()
+                .filter_map(|id| doc.get(*id))
+                .map(|m| {
+                    let mut s = m.shape.clone();
+                    s.translate(dx, dy);
+                    (m.id, s)
+                })
+                .collect(),
+        };
+        let moved: Vec<_> = moved.into_iter().filter(|(id, s)| doc.get(*id).is_some_and(|m| m.shape != *s)).collect();
+        if moved.is_empty() {
+            return;
         }
-        match &target {
-            NudgeTarget::Handle(id, i) => {
-                let gap = xf.img_len(ROTATE_GAP);
-                if let Some(m) = doc.get_mut(*id) {
-                    let h = edit::handles(&m.shape, gap)[*i];
-                    edit::set_handle(&mut m.shape, *i, Pt::new(h.x + dx, h.y + dy));
-                }
-            }
-            NudgeTarget::Bodies(ids) => {
-                for id in ids {
-                    if let Some(m) = doc.get_mut(*id) {
-                        m.shape.translate(dx, dy);
-                    }
-                }
-                let mark = (ui.ctx().cumulative_pass_nr(), buf_of(doc));
-                ui.data_mut(|d| d.insert_temp(egui::Id::unique(NUDGED_KEY), mark));
+        let same = self.burst.as_ref().is_some_and(|b| {
+            b.target == target && b.doc == doc.uid() && b.revision == doc.revision() && time - b.time <= BURST_DELAY
+        });
+        // Toujours une modification (« modifié non sauvegardé ») ; un nouveau
+        // pas d'annulation seulement au début d'une rafale.
+        if same { doc.touch() } else { doc.checkpoint() }
+        for (id, s) in moved {
+            if let Some(m) = doc.get_mut(id) {
+                m.shape = s;
             }
         }
-        self.burst = Some(Burst { target, revision: doc.revision(), buf: buf_of(doc), time });
+        self.burst = Some(Burst { target, doc: doc.uid(), revision: doc.revision(), time });
     }
 }

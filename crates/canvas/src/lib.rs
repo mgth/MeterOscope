@@ -43,7 +43,7 @@ use meteroscope_core::measure::format_number;
 use meteroscope_core::{Calibration, Document, PALETTE, Pt, Shape, ShapeKind, Tool};
 use view::{View, Xf};
 
-pub use keys::{DUPLICATE_OFFSET_KEY, DUPLICATE_SCREEN_OFFSET, NUDGED_KEY, SELECTION_KEY};
+pub use keys::{DUPLICATE_OFFSET_KEY, DUPLICATE_SCREEN_OFFSET, SELECTION_KEY};
 pub use view::{MAX_ZOOM, MIN_ZOOM};
 
 /// Épaisseur de base des traits des mesures et annotations (pixels écran) :
@@ -161,9 +161,9 @@ pub struct Canvas {
     /// ne déplacent qu'elle. Oubliée quand la sélection change ou au clic
     /// sur le corps.
     active_handle: Option<(u64, usize)>,
-    /// Tableau des mesures du document où la poignée active a été choisie
-    /// (les ids se recoupent d'une image de la série à l'autre).
-    active_buf: usize,
+    /// Document ([`Document::uid`]) où la poignée active a été choisie (les
+    /// ids se recoupent d'une image de la série à l'autre).
+    active_doc: u64,
     /// Rafale de flèches en cours (un seul pas d'annulation).
     burst: Option<keys::Burst>,
     hover_hit: Option<Hit>,
@@ -201,7 +201,7 @@ impl Default for Canvas {
             label_rects: Vec::new(),
             has_selection: false,
             active_handle: None,
-            active_buf: 0,
+            active_doc: 0,
             burst: None,
             hover_hit: None,
             shift: false,
@@ -571,7 +571,7 @@ impl Canvas {
 
         // Flèches : poignée active ou sélection.
         let xf = self.xf();
-        self.sync_active_handle(doc, xf);
+        self.sync_active_handle(ui, doc, xf);
         self.keyboard_nudge(ui, doc, &events, time, xf);
         self.publish_duplicate_offset(ui, xf);
 
@@ -779,7 +779,7 @@ impl Canvas {
                         }
                         self.handle_snaps = handle_snaps(doc, id, i);
                         self.active_handle = Some((id, i));
-                        self.active_buf = keys::buf_of(doc);
+                        self.active_doc = doc.uid();
                         GestureKind::Handle(id, i)
                     }
                     Some(Hit::Body(id)) => {

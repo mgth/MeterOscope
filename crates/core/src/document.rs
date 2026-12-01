@@ -10,6 +10,26 @@ use std::collections::BTreeMap;
 
 const UNDO_LIMIT: usize = 200;
 
+/// Identité d'un document en mémoire, voir [`Document::uid`]. Chaque
+/// document créé, lu ou copié en reçoit une nouvelle ; elle le suit quand on
+/// le déplace ou l'échange (`mem::swap`) et survit à annuler/rétablir.
+#[derive(Debug, PartialEq, Eq)]
+struct DocUid(u64);
+
+impl Default for DocUid {
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for DocUid {
+    /// Une copie est un autre document.
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 fn is_zero(v: &f64) -> bool {
     *v == 0.0
 }
@@ -72,6 +92,8 @@ pub struct Document {
     /// Incrémenté à chaque modification enregistrée (pour « modifié non sauvegardé »).
     #[serde(skip)]
     revision: u64,
+    #[serde(skip)]
+    uid: DocUid,
 }
 
 impl Document {
@@ -108,6 +130,22 @@ impl Document {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Signale une modification directe qui prolonge le dernier pas
+    /// d'annulation (rafale de flèches, réglage continu d'une couleur) : le
+    /// document est modifié, sans nouveau point d'annulation.
+    pub fn touch(&mut self) {
+        self.revision += 1;
+    }
+
+    /// Identité de ce document en mémoire : deux documents distincts (images
+    /// d'une série, flux caméra, copie) n'ont jamais la même, alors que leurs
+    /// ids de mesures et leurs révisions se recoupent. Elle suit le document
+    /// déplacé ou échangé, survit à annuler/rétablir, et change pour une copie
+    /// (`clone`, [`Document::detached`]) ou un document relu.
+    pub fn uid(&self) -> u64 {
+        self.uid.0
     }
 
     fn restore(&mut self, s: Snapshot) {
@@ -485,6 +523,27 @@ mod tests {
         // Le compteur continue après les copies.
         let next = d.add(Shape::Length { a: Pt::new(0., 0.), b: Pt::new(1., 0.) });
         assert_eq!(d.get(next).unwrap().name, "Longueur 5");
+    }
+
+    #[test]
+    fn identite_stable_et_distincte() {
+        meteroscope_i18n::set_language("fr");
+        let mut a = Document::new();
+        let mut b = Document::new();
+        assert_ne!(a.uid(), b.uid());
+        let ua = a.uid();
+        a.add(Shape::Marker { p: Pt::new(1., 1.) });
+        assert!(a.undo() && a.redo());
+        assert_eq!(a.uid(), ua, "annuler/rétablir garde l'identité");
+        std::mem::swap(&mut a, &mut b);
+        assert_eq!(b.uid(), ua, "l'identité suit le document échangé");
+        assert_ne!(b.clone().uid(), ua);
+        assert_ne!(b.detached().uid(), ua);
+        let back: Document = serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap();
+        assert_ne!(back.uid(), ua);
+        let r = b.revision();
+        b.touch();
+        assert_eq!((b.revision(), b.can_undo()), (r + 1, true));
     }
 
     #[test]

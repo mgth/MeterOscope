@@ -735,27 +735,97 @@ fn couleur_libre_a_cote_de_la_palette() {
     assert!(harness.query_by_label("Couleur libre").is_none());
 }
 
-/// La vue déplace toute la sélection multiple au clavier et le signale
-/// (`NUDGED_KEY`, voir `meteroscope_canvas`) : la liste garde la sélection,
-/// bien qu'aucune mesure retenue ne soit restée identique.
+/// La vue déplace toute la sélection multiple au clavier : aucune mesure
+/// retenue ne reste identique, la liste garde pourtant la sélection, et
+/// aussi après Ctrl+Z (le document reste le même).
 #[test]
-fn selection_gardee_apres_deplacement_au_clavier() {
+fn selection_gardee_apres_deplacement_et_annuler() {
     meteroscope_i18n::set_language("fr");
     let mut doc = Document::new();
     let ids: Vec<u64> = (1..=3).map(|i| doc.add(length(i as f64 * 10.0))).collect();
+    doc.selected = Some(ids[0]);
     let mut harness = panel_harness(doc);
     harness.run();
     harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
     harness.run();
     assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), ids);
-    // Ce que fait la vue : tout déplacer, signaler le tableau touché.
+    // Ce que fait la vue : un pas d'annulation, tout déplacer.
+    harness.state_mut().doc.checkpoint();
     for m in &mut harness.state_mut().doc.measurements {
         m.shape.translate(1.0, 0.0);
     }
-    let buf = harness.state().doc.measurements.as_ptr() as usize;
-    let pass = harness.ctx.cumulative_pass_nr();
-    // Hors d'une passe, le compteur vaut déjà le numéro de la suivante.
-    harness.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("meteroscope_deplacement_clavier"), (pass - 1, buf)));
     harness.step();
     assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), ids);
+    assert!(harness.state_mut().doc.undo());
+    harness.step();
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), ids);
+    // Un autre document (image suivante de la série), mêmes ids : rien de retenu.
+    let mut other = Document::new();
+    (1..=3).for_each(|i| {
+        other.add(length(i as f64 * 10.0));
+    });
+    other.selected = Some(ids[0]);
+    harness.state_mut().doc = other;
+    harness.step();
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), vec![ids[0]]);
+}
+
+#[test]
+fn raccourcis_de_liste_attendent_la_fin_d_un_geste() {
+    meteroscope_i18n::set_language("fr");
+    let mut doc = Document::new();
+    let a = doc.add(length(10.0));
+    doc.add(length(20.0));
+    doc.selected = Some(a);
+    let mut harness = panel_harness(doc);
+    harness.run();
+    let undo_before = count_undo(&harness.state().doc);
+    // Bouton enfoncé (un glisser en cours dans la vue, p. ex.).
+    let pos = egui::pos2(160.0, 650.0);
+    harness.event(egui::Event::PointerMoved(pos));
+    harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    harness.step();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::D);
+    harness.step();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    harness.step();
+    assert_eq!(harness.state().doc.measurements.len(), 2);
+    assert_eq!(count_undo(&harness.state().doc), undo_before);
+    assert_eq!(meteroscope_panels::selection(&harness.ctx, &harness.state().doc), vec![a]);
+    harness.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    harness.step();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, Key::D);
+    harness.run();
+    assert_eq!(harness.state().doc.measurements.len(), 3);
+}
+
+#[test]
+fn deux_reglages_de_couleur_deux_pas() {
+    meteroscope_i18n::set_language("fr");
+    let mut doc = Document::new();
+    let a = doc.add(length(10.0));
+    let mut harness = panel_harness(doc);
+    harness.run();
+    harness.get_by_label("Couleur").click();
+    harness.run();
+    let undo_before = count_undo(&harness.state().doc);
+    let label = harness.get_by_label("Couleur libre").rect();
+    let glisser = |harness: &mut Harness<'static, PanelState>, from: egui::Pos2, to: egui::Pos2| {
+        harness.drag_at(from);
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        harness.drop_at(to);
+        harness.run();
+    };
+    let p = egui::pos2(label.left() + 40.0, label.bottom() + 50.0);
+    glisser(&mut harness, p, p + egui::vec2(30.0, 10.0));
+    let first = harness.state().doc.get(a).unwrap().color;
+    // Second réglage, sélecteur relâché entre les deux : un autre pas.
+    glisser(&mut harness, p + egui::vec2(60.0, 40.0), p + egui::vec2(90.0, 60.0));
+    let second = harness.state().doc.get(a).unwrap().color;
+    assert_ne!(first, second);
+    assert_eq!(count_undo(&harness.state().doc), undo_before + 2);
+    assert!(harness.state_mut().doc.undo());
+    assert_eq!(harness.state().doc.get(a).unwrap().color, first);
 }
