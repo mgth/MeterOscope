@@ -399,6 +399,28 @@ fn texte_sur_plusieurs_lignes() {
     assert_eq!(h.state().doc.measurements.len(), 1);
 }
 
+/// Texte plus large que la vue : le champ revient à la ligne, et sa zone de
+/// clics couvre toutes ses rangées (un clic dedans ne valide pas la saisie).
+#[test]
+fn champ_plus_large_que_la_vue() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    h.state_mut().canvas.set_tool(Tool::Draw(ShapeKind::Text));
+    click(&mut h, 100.0, 50.0);
+    h.step();
+    type_text(&mut h, &"fissure ".repeat(60));
+    h.step();
+    let field = h.state().canvas.annot.field.unwrap();
+    // Au moins quatre rangées de 13 px (480 caractères, vue de 800 px).
+    assert!(field.height() > 4.0 * 13.0, "{field:?}");
+    // Dans la dernière rangée.
+    let low = Pos2::new(field.center().x, field.bottom() - 12.0);
+    button(&mut h, low, PointerButton::Primary, true);
+    button(&mut h, low, PointerButton::Primary, false);
+    h.step();
+    assert!(h.state().canvas.is_editing_text() && h.state().doc.measurements.is_empty());
+}
+
 #[test]
 fn fleche_et_texte_facultatif() {
     meteroscope_i18n::set_language("fr");

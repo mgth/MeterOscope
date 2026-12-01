@@ -60,6 +60,8 @@ fn canvas_rows() -> Vec<(String, String)> {
     let names = egui::ModifierNames::NAMES;
     vec![
         (Key::Enter.name().to_owned(), tr!("help.draw_finish").to_owned()),
+        // Lue par l'éditeur de texte des annotations (`canvas/annotate`).
+        (format!("{}+{}", names.shift, Key::Enter.name()), tr!("help.text_newline").to_owned()),
         (Key::Backspace.name().to_owned(), tr!("help.draw_back").to_owned()),
         (names.shift.to_owned(), tr!("help.draw_constrain").to_owned()),
         (names.alt.to_owned(), tr!("help.draw_free").to_owned()),
@@ -182,7 +184,7 @@ mod tests {
         assert!(all[0].rows.iter().any(|(k, l)| k.contains("F1") && l == tr!("shortcut.help")));
         // La capture caméra (touche lue dans la table par `app/live`) et les touches de la vue image.
         assert!(all[0].rows.iter().any(|(k, l)| k == "Enter" && l == tr!("shortcut.capture")));
-        assert_eq!(all[2].rows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Enter", "Backspace", "Shift", "Alt", "Space"]);
+        assert_eq!(all[2].rows.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(), ["Enter", "Shift+Enter", "Backspace", "Shift", "Alt", "Space"]);
         // Édition des mesures (PR 28).
         assert_eq!(all[3].rows.len(), 4);
         assert!(all[3].rows[0].0.ends_with('A') && all[3].rows[1].0.ends_with('D') && all[3].rows[3].0.starts_with("Shift+"));
