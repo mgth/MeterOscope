@@ -108,14 +108,6 @@ impl Metrics {
     }
 }
 
-/// Une ligne d'une étiquette : texte, abscisse et ligne de base du début, largeur.
-pub(crate) struct TextLine<'a> {
-    pub s: &'a str,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-}
-
 /// Support de dessin d'un export : calque de pixels ou texte SVG.
 pub(crate) trait Surface {
     fn metrics(&self) -> Metrics;
@@ -123,13 +115,6 @@ pub(crate) trait Surface {
     fn paint(&mut self, g: &Geom, fill: Option<Rgba>, pen: Option<Pen>);
     /// Texte blanc d'une ligne, ligne de base en (x, y), de largeur `width`.
     fn text(&mut self, s: &str, x: f32, y: f32, size: f32, width: f32);
-    /// Texte de plusieurs lignes, chacune comme pour [`Surface::text`] :
-    /// (texte, x, ligne de base, largeur). Le SVG en fait un seul élément.
-    fn text_lines(&mut self, lines: &[TextLine], size: f32) {
-        for l in lines {
-            self.text(l.s, l.x, l.y, size, l.width);
-        }
-    }
     /// Début du dessin d'une mesure (groupe SVG).
     fn open(&mut self, _m: &Measurement) {}
     /// Fin du dessin de la mesure ouverte.
@@ -241,21 +226,14 @@ impl<'a, S: Surface> Pencil<'a, S> {
         let one = size * 1.1 + size * 0.35;
         let frame = Geom::Rect { x: x0, y: y0, w: bw, h: bh, r: one * 0.22 };
         self.s.paint(&frame, Some(LABEL_BG), pen(rgb(accent, 230), (line * 0.5).max(1.0)));
-        // Chaque ligne centrée sous la précédente ; une ligne vide garde sa place.
-        let rows: Vec<TextLine> = lines
-            .into_iter()
-            .enumerate()
-            .filter(|(_, l)| !l.trim().is_empty())
-            .map(|(i, l)| {
-                let width = text_width(l, size);
-                // Centrage vertical sur la hauteur des capitales/chiffres (~0,7 em).
-                let y = y0 + one / 2.0 + size * 0.35 + i as f32 * size * LINE_PITCH;
-                TextLine { s: l, x: x0 + (bw - width) / 2.0, y, width }
-            })
-            .collect();
-        match rows.as_slice() {
-            [l] => self.s.text(l.s, l.x, l.y, size, l.width),
-            _ => self.s.text_lines(&rows, size),
+        // Chaque ligne centrée sous la précédente ; une ligne vide garde sa
+        // place. Un texte par ligne : en SVG, `textLength` n'est respecté
+        // (Inkscape) que sur un `<text>`, pas sur un `<tspan>`.
+        for (i, l) in lines.into_iter().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+            // Centrage vertical sur la hauteur des capitales/chiffres (~0,7 em).
+            let baseline = y0 + one / 2.0 + size * 0.35 + i as f32 * size * LINE_PITCH;
+            let tw = text_width(l, size);
+            self.s.text(l, x0 + (bw - tw) / 2.0, baseline, size, tw);
         }
     }
 

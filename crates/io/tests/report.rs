@@ -49,7 +49,7 @@ fn svg_bien_forme() {
     let groups: Vec<_> = x.descendants().filter(|n| n.has_tag_name("g") && n.attribute("id").is_some_and(|i| i.len() > 1 && i.starts_with('m') && i[1..].bytes().all(|b| b.is_ascii_digit()))).collect();
     assert_eq!(groups.len(), doc.measurements.len() - 1);
     assert_eq!(groups[0].attribute("data-groupe"), Some("Zone 1"));
-    let texts: Vec<String> = x.descendants().filter(|n| n.has_tag_name("text") || n.has_tag_name("tspan")).filter_map(|n| n.text().map(str::to_owned)).collect();
+    let texts: Vec<String> = x.descendants().filter(|n| n.has_tag_name("text")).filter_map(|n| n.text().map(str::to_owned)).collect();
     for expected in ["Pièce <A> & \"B\"", "Défaut 欠陥 결함 缺陷", "1", "71,57°"] {
         assert!(texts.iter().any(|t| t == expected), "{expected:?} absent de {texts:?}");
     }
@@ -212,7 +212,7 @@ fn svg_barre_d_echelle_reglee() {
 fn svg_texts(doc: &Document) -> Vec<String> {
     let svg = svg_string(&photo(640, 480), doc, &SvgBackground::None).unwrap();
     let x = roxmltree::Document::parse(&svg).unwrap();
-    x.descendants().filter(|n| n.has_tag_name("text") || n.has_tag_name("tspan")).filter_map(|n| n.text().map(str::to_owned)).collect()
+    x.descendants().filter(|n| n.has_tag_name("text")).filter_map(|n| n.text().map(str::to_owned)).collect()
 }
 
 /// Les étiquettes exportées portent le même texte qu'à l'écran.
