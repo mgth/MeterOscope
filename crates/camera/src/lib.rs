@@ -28,11 +28,18 @@ mod backend;
 #[path = "other.rs"]
 mod backend;
 
+#[cfg(windows)]
+mod windows_ranges;
+
 /// Une caméra détectée.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
     pub index: u32,
     pub name: String,
+    /// Identifiant stable de l'appareil, qui distingue deux caméras du même
+    /// modèle (numéro de série USB, port, lien symbolique du pilote…) ; le
+    /// nom faute de mieux.
+    pub uid: String,
 }
 
 /// Une image capturée, RGBA 8 bits, lignes de haut en bas.
@@ -99,6 +106,14 @@ pub struct VideoMode {
 
 /// Cadence en dessous de laquelle un mode n'est plus considéré comme fluide.
 const FLUID_FPS: f32 = 14.5;
+
+/// Réglages de caméra (exposition, gain…) pris en charge sur ce système.
+/// Pas sous macOS : nokhwa y interroge des réglages propres à iOS, et un
+/// sélecteur inconnu y lève une exception Objective-C qui fermerait
+/// l'application (non vérifiable sans Mac).
+pub const fn controls_supported() -> bool {
+    !cfg!(target_os = "macos")
+}
 
 /// Liste les caméras utilisables (sans doublons : sous Linux une webcam
 /// expose plusieurs nœuds /dev/video*, ne garder que ceux qui capturent).

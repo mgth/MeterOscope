@@ -12,7 +12,7 @@ JSON, l'anglais sert de référence).
 
 - **Sources** : photo (EXIF pris en compte), image collée, caméra ou microscope USB en direct
   (mesure sur le flux, réticule gradué, réglages de la caméra : exposition, gain, mise au point,
-  balance des blancs, retenus par caméra ; capture), série de plusieurs images dans un même projet.
+  balance des blancs, retenus par caméra — sous Linux et Windows, pas sous macOS ; capture), série de plusieurs images dans un même projet.
 - **Référence** : échelle sur un segment de longueur connue, préréglages nommés, redressement
   d'une photo inclinée, correction de perspective d'une photo prise de biais.
 - **Mesures** : longueur, chemin, distance point-droite, écart entre parallèles, profil

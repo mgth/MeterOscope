@@ -207,7 +207,7 @@ impl CameraView {
         if std::mem::take(&mut self.apply_saved)
             && let (Some(s), Some(d)) = (&self.stream, &self.current)
         {
-            s.set_controls(settings.camera_controls(&d.name));
+            s.set_controls(settings.camera_controls(&d.uid, &d.name));
         }
         ui.horizontal(|ui| {
             ui.add_space(6.0);
@@ -266,10 +266,13 @@ impl CameraView {
             });
             settings.set_reticle(r);
             ui.separator();
-            let open = self.settings_open;
-            let b = egui::Button::new(format!("🎛  {}", tr!("camera.settings"))).selected(open);
-            if ui.add_enabled(self.stream.is_some(), b).on_hover_text(tr!("camera.settings_tip")).clicked() {
-                self.settings_open = !open;
+            // Pas de réglages sous macOS (voir `meteroscope_camera::controls_supported`).
+            if meteroscope_camera::controls_supported() {
+                let open = self.settings_open;
+                let b = egui::Button::new(format!("🎛  {}", tr!("camera.settings"))).selected(open);
+                if ui.add_enabled(self.stream.is_some(), b).on_hover_text(tr!("camera.settings_tip")).clicked() {
+                    self.settings_open = !open;
+                }
             }
             if let Some(fps) = self.stream.as_ref().and_then(|s| s.measured_fps()).filter(|_| !paused) {
                 ui.weak(format!("{fps:.0} i/s"));
@@ -304,9 +307,12 @@ impl CameraView {
     /// seulement ce que la caméra propose, appliqué en direct et retenu pour
     /// cette caméra. Ce ne sont pas des modifications du document.
     pub fn settings_panel(&mut self, ui: &mut Ui, settings: &mut Settings) {
-        if !self.settings_open || self.stream.is_none() {
+        if !self.settings_open || self.stream.is_none() || !meteroscope_camera::controls_supported() {
             return;
         }
+        // Flux en erreur (caméra débranchée…) : panneau inactif, rien n'est
+        // demandé ni retenu.
+        let broken = self.error.is_some();
         let list = self.shown_controls();
         let mut changes: Vec<(String, i64, bool)> = Vec::new();
         let mut reset = false;
@@ -321,6 +327,9 @@ impl CameraView {
                 });
             });
             ui.separator();
+            if broken {
+                ui.disable();
+            }
             if list.is_empty() {
                 ui.weak(tr!("camera.settings_none"));
                 return;
@@ -339,6 +348,9 @@ impl CameraView {
                 }
             });
         });
+        if broken {
+            return;
+        }
         if reset {
             self.reset_controls(settings);
         }
@@ -351,18 +363,24 @@ impl CameraView {
     /// `commit` : geste terminé (le fichier des réglages est alors écrit).
     fn set_control(&mut self, settings: &mut Settings, id: &str, value: i64, commit: bool) {
         let (Some(s), Some(d)) = (&self.stream, &self.current) else { return };
+        if s.error().is_some() {
+            return;
+        }
         s.set_control(id, value);
         self.edits.insert(id.to_owned(), (value, Instant::now()));
-        settings.set_camera_control(&d.name, id, value, commit);
+        settings.set_camera_control(&d.uid, id, value, commit);
     }
 
     /// « Valeurs par défaut » : la caméra revient à ses valeurs d'usine et
     /// ses réglages retenus sont oubliés.
     fn reset_controls(&mut self, settings: &mut Settings) {
         let (Some(s), Some(d)) = (&self.stream, &self.current) else { return };
+        if s.error().is_some() {
+            return;
+        }
         s.reset_controls();
         self.edits.clear();
-        settings.clear_camera_controls(&d.name);
+        settings.clear_camera_controls(&d.uid);
     }
 
     /// Prend en compte la dernière image du flux (sauf en pause) et met la
@@ -538,10 +556,12 @@ mod tests {
         view.stream.as_ref().unwrap().reset_controls();
         frames(&ctx, &mut view, &mut settings, 20);
         assert_ne!(wanted.iter().map(|(id, _)| value(&view, id)).collect::<Vec<_>>(), wanted.iter().map(|(_, v)| Some(*v)).collect::<Vec<_>>());
+        let uid = view.current.as_ref().unwrap().uid.clone();
+        assert_ne!(uid, name, "identifiant stable distinct du nom");
         view.stop();
         drop(view);
         let mut settings = Settings::load_from(&file);
-        let mut saved = settings.camera_controls(&name);
+        let mut saved = settings.camera_controls(&uid, &name);
         saved.sort();
         wanted.sort();
         assert_eq!(saved, wanted, "réglages retenus dans settings.json");
@@ -560,7 +580,7 @@ mod tests {
         for c in list.iter().filter(|c| !c.governs.is_empty()) {
             assert_eq!(c.value, c.default, "{}", c.id);
         }
-        assert!(Settings::load_from(&file).camera_controls(&name).is_empty());
+        assert!(Settings::load_from(&file).camera_controls(&uid, &name).is_empty());
         view.stop();
         std::fs::remove_dir_all(&dir).unwrap();
     }

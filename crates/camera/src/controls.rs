@@ -90,7 +90,9 @@ const KNOWN: &[(&str, Name)] = &[
 
 /// Cases « automatique » et réglages manuels qu'elles commandent.
 const AUTO: &[(&str, &[&str])] = &[
-    ("exposure_auto", &["exposure", "exposure_basic", "iris"]),
+    // Pas l'iris : en priorité d'ouverture, l'exposition automatique le
+    // laisse manuel (le pilote le signale inactif quand il ne l'est pas).
+    ("exposure_auto", &["exposure", "exposure_basic"]),
     ("gain_auto", &["gain", "exposure_basic"]),
     ("focus_auto", &["focus"]),
     ("white_balance_auto", &["white_balance", "red_balance", "blue_balance"]),
@@ -117,11 +119,15 @@ pub(crate) fn finish(mut list: Vec<CameraControl>) -> Vec<CameraControl> {
             c.governs = governs.iter().map(|s| (*s).to_owned()).collect();
         }
     }
+    // Un réglage commandé par une case « automatique » suit l'état de la
+    // case (qui peut venir d'être changée, avant toute relecture) ; les
+    // autres gardent l'état donné par le pilote.
     let autos: Vec<(Vec<String>, bool)> =
         list.iter().filter(|c| !c.governs.is_empty()).map(|c| (c.governs.clone(), c.is_auto_on())).collect();
     for c in &mut list {
-        if autos.iter().any(|(g, on)| *on && g.contains(&c.id)) {
-            c.inactive = true;
+        let mut governing = autos.iter().filter(|(g, _)| g.contains(&c.id)).peekable();
+        if governing.peek().is_some() {
+            c.inactive = governing.any(|(_, on)| *on);
         }
     }
     let rank = |c: &CameraControl| KNOWN.iter().position(|(k, _)| *k == c.id).unwrap_or(KNOWN.len());
@@ -147,49 +153,73 @@ pub(crate) trait Driver {
 /// (exposition automatique…) et l'état grisé suivent.
 const REFRESH: Duration = Duration::from_secs(1);
 
-/// Écritures à faire, dans l'ordre : les cases « automatique » d'abord (un
-/// réglage manuel n'est accepté qu'une fois son automatique coupé), chaque
-/// réglage une seule fois (la dernière demande gagne).
+/// Relecture après des écritures, une fois le geste fini (pas de transferts
+/// USB à chaque image pendant le glissement d'un curseur).
+const SETTLE: Duration = Duration::from_millis(300);
+
+/// Écritures à faire, dans l'ordre.
+///
+/// Réglages demandés : les cases « automatique » d'abord (un réglage manuel
+/// n'est accepté qu'une fois son automatique coupé), chaque réglage une
+/// seule fois (la dernière demande gagne).
+///
+/// Valeurs par défaut (annulent les demandes précédentes) : automatiques
+/// coupés, réglages manuels à leur défaut, puis automatiques à leur défaut ;
+/// sans cela un réglage manuel commandé par un automatique actif garderait
+/// sa valeur.
 pub(crate) fn plan(requests: Vec<Request>, list: &[CameraControl]) -> Vec<(String, i64)> {
     let mut ops: Vec<(String, i64)> = Vec::new();
+    let mut sets: Vec<(String, i64)> = Vec::new();
     for r in requests {
-        let new: Vec<(String, i64)> = match r {
-            Request::Set(id, v) => vec![(id, v)],
-            Request::Reset => list.iter().map(|c| (c.id.clone(), c.default)).collect(),
-        };
-        for (id, v) in new {
-            ops.retain(|(i, _)| *i != id);
-            ops.push((id, v));
+        match r {
+            Request::Set(id, v) => {
+                sets.retain(|(i, _)| *i != id);
+                sets.push((id, v));
+            }
+            Request::Reset => {
+                sets.clear();
+                ops.clear();
+                let autos = || list.iter().filter(|c| !c.governs.is_empty());
+                ops.extend(autos().filter(|a| a.is_auto_on()).map(|a| (a.id.clone(), 0)));
+                ops.extend(list.iter().filter(|c| c.governs.is_empty()).map(|c| (c.id.clone(), c.default)));
+                ops.extend(autos().map(|a| (a.id.clone(), a.default)));
+            }
         }
     }
     let is_auto = |id: &str| list.iter().any(|c| c.id == id && !c.governs.is_empty());
-    ops.sort_by_key(|(id, _)| !is_auto(id));
+    sets.sort_by_key(|(id, _)| !is_auto(id));
+    ops.extend(sets);
     ops
 }
 
 /// État des réglages tenu par le fil de capture.
 #[derive(Default)]
 pub(crate) struct Service {
+    /// Dernière relecture complète (tentée, même si le pilote a échoué).
     last: Option<Instant>,
+    /// Dernières écritures pas encore suivies d'une relecture.
+    written: Option<Instant>,
 }
 
 impl Service {
-    /// Applique les demandes en attente, puis relit les réglages si besoin.
-    /// Renvoie la nouvelle liste à publier, et l'erreur d'écriture éventuelle
-    /// (`Some(None)` : écritures réussies, l'erreur précédente s'efface).
+    /// Applique les demandes en attente, ou relit les réglages si c'est le
+    /// moment. Renvoie la nouvelle liste à publier, et l'erreur d'écriture
+    /// éventuelle (`Some(None)` : écritures réussies, l'erreur précédente
+    /// s'efface).
     pub(crate) fn run(
         &mut self,
         driver: &mut dyn Driver,
         requests: Vec<Request>,
         current: &[CameraControl],
     ) -> Option<(Vec<CameraControl>, Option<Option<String>>)> {
-        let due = self.last.is_none_or(|t| t.elapsed() >= REFRESH);
-        if requests.is_empty() && !due {
-            return None;
-        }
-        let mut error = None;
+        let now = Instant::now();
         if !requests.is_empty() {
-            let mut list = if current.is_empty() { finish(driver.query()) } else { current.to_vec() };
+            let mut list = if current.is_empty() {
+                self.last = Some(now);
+                finish(driver.query())
+            } else {
+                current.to_vec()
+            };
             let mut failed = None;
             for (id, v) in plan(requests, &list) {
                 let Some(i) = list.iter().position(|c| c.id == id) else { continue };
@@ -204,10 +234,21 @@ impl Service {
                     Err(e) => failed = Some(format!("{} : {e}", list[i].name)),
                 }
             }
-            error = Some(failed);
+            self.written = Some(Instant::now());
+            // Les valeurs écrites, sans relire la caméra : la relecture
+            // attend la fin du geste.
+            return Some((finish(list), Some(failed)));
         }
-        self.last = Some(Instant::now());
-        Some((finish(driver.query()), error))
+        let due = self.last.is_none_or(|t| now.duration_since(t) >= REFRESH);
+        let settled = self.written.is_some_and(|t| now.duration_since(t) >= SETTLE);
+        if !due && !settled {
+            return None;
+        }
+        // Horodaté avant d'interroger le pilote : s'il échoue (panique
+        // rattrapée plus haut), la relecture n'est pas retentée à chaque image.
+        self.last = Some(now);
+        self.written = None;
+        Some((finish(driver.query()), None))
     }
 }
 
@@ -268,7 +309,7 @@ mod tests {
         let ids: Vec<&str> = l.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, ["exposure_auto", "exposure", "gain", "v4l2-0x1234"]);
         assert!(l[1].inactive && !l[2].inactive);
-        assert_eq!(l[0].governs, ["exposure", "exposure_basic", "iris"]);
+        assert_eq!(l[0].governs, ["exposure", "exposure_basic"]);
         assert_eq!(l[1].name, "Exposition");
         // Un nom inconnu reste celui du pilote.
         assert_eq!(l[3].name, "v4l2-0x1234");
@@ -296,14 +337,53 @@ mod tests {
         let (list, err) = s.run(&mut cam, req, &[]).unwrap();
         assert_eq!(cam.writes, [("exposure_auto".to_owned(), 0), ("exposure".to_owned(), 40)]);
         assert!(err.unwrap().unwrap().contains("broken"));
+        // Dégrisé tout de suite, sans attendre la relecture.
         assert!(!list.iter().find(|c| c.id == "exposure").unwrap().inactive);
-        // Rien de demandé, relecture pas encore due : rien à publier.
+        // Rien de demandé, geste pas encore fini : pas de relecture.
         assert!(s.run(&mut cam, vec![], &list).is_none());
-        // Valeurs par défaut : l'automatique revient, le manuel n'est pas écrit.
-        cam.writes.clear();
-        let (list, err) = s.run(&mut cam, vec![Request::Reset], &list).unwrap();
-        assert_eq!(err, Some(Some("broken : refus".to_owned())));
-        assert_eq!(cam.writes, [("exposure_auto".to_owned(), 1), ("gain".to_owned(), 50)]);
+    }
+
+    /// Valeurs par défaut : un réglage manuel commandé par un automatique
+    /// actif revient aussi à son défaut (automatique coupé le temps de
+    /// l'écrire), puis l'automatique revient au sien.
+    #[test]
+    fn valeurs_par_defaut() {
+        meteroscope_i18n::set_language("fr");
+        let mut cam = Fake {
+            list: vec![range("exposure", 10), switch("exposure_auto", true), range("gain", 0), range("broken", 0)],
+            writes: vec![],
+        };
+        let mut s = Service::default();
+        let list = finish(cam.query());
         assert!(list.iter().find(|c| c.id == "exposure").unwrap().inactive);
+        let req = vec![Request::Set("gain".into(), 20), Request::Reset];
+        let (list, err) = s.run(&mut cam, req, &list).unwrap();
+        assert_eq!(err, Some(Some("broken : refus".to_owned())));
+        let w = |id: &str, v| (id.to_owned(), v);
+        assert_eq!(cam.writes, [w("exposure_auto", 0), w("exposure", 50), w("gain", 50), w("exposure_auto", 1)]);
+        assert!(list.iter().find(|c| c.id == "exposure").unwrap().inactive);
+        assert_eq!(list.iter().find(|c| c.id == "exposure").unwrap().value, 50);
+    }
+
+    /// Un pilote qui panique à la relecture n'est pas réinterrogé à chaque
+    /// image.
+    #[test]
+    fn pilote_en_faute_pas_relu_a_chaque_image() {
+        struct Panique(u32);
+        impl Driver for Panique {
+            fn query(&mut self) -> Vec<CameraControl> {
+                self.0 += 1;
+                panic!("pilote");
+            }
+            fn write(&mut self, _: &CameraControl, _: i64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut d = Panique(0);
+        let mut s = Service::default();
+        for _ in 0..5 {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.run(&mut d, vec![], &[])));
+        }
+        assert_eq!(d.0, 1);
     }
 }

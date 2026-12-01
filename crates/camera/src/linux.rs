@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use v4l::buffer::Type;
-use v4l::control::{Control as V4lControl, Flags as CtrlFlags, MenuItem, Type as CtrlType, Value as CtrlValue};
+use v4l::control::{Control as V4lControl, Flags as CtrlFlags, Value as CtrlValue};
 use v4l::frameinterval::FrameIntervalEnum;
 use v4l::framesize::FrameSizeEnum;
 use v4l::io::mmap::Stream as MmapStream;
@@ -80,7 +80,35 @@ pub(crate) fn list_devices() -> Vec<DeviceInfo> {
     // Caméras couleur d'abord (l'application ouvre la première par défaut),
     // puis les autres flux (infrarouge, profondeur…).
     found.sort_by_key(|&(i, rank)| (std::cmp::Reverse(rank), i));
-    found.into_iter().map(|(index, _)| DeviceInfo { index, name: device_name(index) }).collect()
+    found
+        .into_iter()
+        .map(|(index, _)| {
+            let name = device_name(index);
+            let uid = device_uid(index).unwrap_or_else(|| name.clone());
+            DeviceInfo { index, name, uid }
+        })
+        .collect()
+}
+
+/// Identifiant stable d'un nœud vidéo : fabricant, produit, numéro de série
+/// et interface USB (une caméra 3D expose plusieurs capteurs sous un même
+/// numéro de série), sinon l'emplacement sur le bus. `/dev/v4l/by-id` ne
+/// suffit pas : ses liens se recouvrent entre les interfaces d'un même
+/// appareil.
+fn device_uid(index: u32) -> Option<String> {
+    let class = PathBuf::from(format!("/sys/class/video4linux/video{index}"));
+    let node = std::fs::read_to_string(class.join("index")).map(|t| t.trim().to_owned()).unwrap_or_else(|_| "0".into());
+    let iface = std::fs::canonicalize(class.join("device")).ok()?;
+    let iface_name = iface.file_name()?.to_str()?.to_owned();
+    let read = |f: &str| {
+        let t = std::fs::read_to_string(iface.parent()?.join(f)).ok()?;
+        Some(t.trim().to_owned()).filter(|t| !t.is_empty())
+    };
+    let interface = iface_name.rsplit(':').next().unwrap_or("");
+    Some(match (read("idVendor"), read("idProduct"), read("serial")) {
+        (Some(v), Some(p), Some(serial)) => format!("usb-{v}:{p}-{serial}-{interface}-{node}"),
+        _ => format!("bus-{iface_name}-{node}"),
+    })
 }
 
 pub(crate) fn list_modes(device: &DeviceInfo) -> Vec<VideoMode> {
@@ -401,13 +429,15 @@ fn control_id(cid: u32) -> String {
 
 impl Driver for V4lControls<'_> {
     fn query(&mut self) -> Vec<CameraControl> {
-        // Le crate `v4l` panique sur un type de réglage qu'il ne connaît pas.
-        let descs = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dev.query_controls()));
-        let Ok(Ok(descs)) = descs else { return Vec::new() };
         self.conv.clear();
         let mut out = Vec::new();
-        for d in descs {
+        for d in query_descriptions(self.dev) {
             if d.flags.intersects(CtrlFlags::DISABLED | CtrlFlags::READ_ONLY | CtrlFlags::WRITE_ONLY) {
+                continue;
+            }
+            // Types pris en charge seulement : `control` relit la description
+            // par le crate `v4l`, qui panique sur un type inconnu.
+            if !matches!(d.typ, TYPE_INTEGER | TYPE_BOOLEAN | TYPE_MENU | TYPE_INTEGER64) {
                 continue;
             }
             let Ok(cur) = self.dev.control(d.id) else { continue };
@@ -416,42 +446,23 @@ impl Driver for V4lControls<'_> {
                 CtrlValue::Boolean(b) => b as i64,
                 _ => continue,
             };
-            let items = || -> Vec<(i64, String)> {
-                d.items
-                    .iter()
-                    .flatten()
-                    .map(|(i, item)| {
-                        (*i as i64, match item {
-                            MenuItem::Name(n) => n.clone(),
-                            MenuItem::Value(v) => v.to_string(),
-                        })
-                    })
-                    .collect()
-            };
+            let items = || d.items.clone();
             let (kind, value, default, conv) = match d.typ {
-                CtrlType::Integer | CtrlType::Integer64 if d.maximum > d.minimum => (
+                TYPE_INTEGER | TYPE_INTEGER64 if d.maximum > d.minimum => (
                     ControlKind::Range { min: d.minimum, max: d.maximum, step: (d.step as i64).max(1) },
                     value,
                     d.default,
                     Conv::Integer,
                 ),
-                CtrlType::Boolean => (ControlKind::Bool, value, d.default, Conv::Boolean),
+                TYPE_BOOLEAN => (ControlKind::Bool, value, d.default, Conv::Boolean),
                 // Sans mode manuel, ce n'est pas une case « automatique » : un
                 // menu ordinaire (traité plus bas) sous un autre identifiant.
-                CtrlType::Menu if d.id == EXPOSURE_AUTO && items().iter().any(|(k, _)| *k == EXPOSURE_MANUAL) => {
-                    let items = items();
-                    // Automatique : la priorité d'ouverture (cadence fixe) si
-                    // la caméra la propose, sinon le premier mode non manuel.
-                    let Some(on) = [3, 0, 2]
-                        .into_iter()
-                        .find(|v| items.iter().any(|(k, _)| k == v))
-                    else {
-                        continue;
-                    };
+                TYPE_MENU if d.id == EXPOSURE_AUTO && items().iter().any(|(k, _)| *k == EXPOSURE_MANUAL) => {
+                    let Some(on) = exposure_auto_mode(&items(), d.default) else { continue };
                     let auto = |v: i64| (v != EXPOSURE_MANUAL) as i64;
                     (ControlKind::Bool, auto(value), auto(d.default), Conv::ExposureAuto { on })
                 }
-                CtrlType::Menu => {
+                TYPE_MENU => {
                     let items = items();
                     if items.len() < 2 {
                         continue;
@@ -489,5 +500,114 @@ impl Driver for V4lControls<'_> {
             Conv::ExposureAuto { on } => CtrlValue::Integer(if value != 0 { on } else { EXPOSURE_MANUAL }),
         };
         self.dev.set_control(V4lControl { id: cid, value }).map_err(|e| explain(&e))
+    }
+}
+
+/// Mode du menu d'exposition que remet la case « Exposition automatique » :
+/// le mode d'usine s'il est automatique, sinon la priorité d'ouverture
+/// (cadence fixe), sinon le premier mode automatique proposé.
+fn exposure_auto_mode(items: &[(i64, String)], default: i64) -> Option<i64> {
+    let offered = |v: i64| items.iter().any(|(k, _)| *k == v);
+    [default, 3, 0, 2].into_iter().find(|&v| v != EXPOSURE_MANUAL && offered(v))
+}
+
+// Types de réglage V4L2 (videodev2.h).
+const TYPE_INTEGER: u32 = 1;
+const TYPE_BOOLEAN: u32 = 2;
+const TYPE_MENU: u32 = 3;
+const TYPE_INTEGER64: u32 = 5;
+const TYPE_INTEGER_MENU: u32 = 9;
+
+/// Description d'un réglage telle que la donne le pilote.
+struct Description {
+    id: u32,
+    typ: u32,
+    name: String,
+    minimum: i64,
+    maximum: i64,
+    step: u64,
+    default: i64,
+    flags: CtrlFlags,
+    items: Vec<(i64, String)>,
+}
+
+/// Réglages du périphérique (`VIDIOC_QUERY_EXT_CTRL`). Interrogés ici
+/// plutôt que par `Device::query_controls`, qui panique sur un type qu'il ne
+/// connaît pas (p. ex. le rectangle d'une région d'intérêt UVC 1.5) : ces
+/// réglages sont simplement sautés.
+fn query_descriptions(dev: &Device) -> Vec<Description> {
+    use v4l::v4l_sys::{V4L2_CTRL_FLAG_NEXT_COMPOUND, V4L2_CTRL_FLAG_NEXT_CTRL, v4l2_query_ext_ctrl, v4l2_querymenu};
+    use v4l::v4l2::{ioctl, vidioc};
+    let fd = dev.handle().fd();
+    let mut out = Vec::new();
+    let mut id = 0u32;
+    // Borne de sécurité contre un pilote qui bouclerait.
+    for _ in 0..1024 {
+        // SAFETY : structure C initialisée à zéro, remplie par le noyau.
+        let mut q: v4l2_query_ext_ctrl = unsafe { std::mem::zeroed() };
+        q.id = id | V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND;
+        // SAFETY : `q` est du type attendu par cet ioctl et vit pendant l'appel.
+        if unsafe { ioctl(fd, vidioc::VIDIOC_QUERY_EXT_CTRL, &mut q as *mut _ as *mut std::os::raw::c_void) }.is_err() {
+            break;
+        }
+        id = q.id;
+        // SAFETY : le noyau termine le nom par un zéro (tableau de taille fixe).
+        let name = unsafe { std::ffi::CStr::from_ptr(q.name.as_ptr()) }.to_string_lossy().into_owned();
+        let mut items = Vec::new();
+        if q.type_ == TYPE_MENU || q.type_ == TYPE_INTEGER_MENU {
+            let mut i = q.minimum;
+            while i <= q.maximum && items.len() < 64 {
+                // SAFETY : comme plus haut.
+                let mut m: v4l2_querymenu = unsafe { std::mem::zeroed() };
+                m.id = q.id;
+                m.index = i as u32;
+                // Des index peuvent manquer entre min et max (C920) : sautés.
+                if unsafe { ioctl(fd, vidioc::VIDIOC_QUERYMENU, &mut m as *mut _ as *mut std::os::raw::c_void) }.is_ok() {
+                    // SAFETY : l'union porte un nom (menu) ou une valeur (menu d'entiers) selon le type.
+                    // (Copie de l'union : la structure est « packed ».)
+                    let u = m.__bindgen_anon_1;
+                    let label = if q.type_ == TYPE_MENU {
+                        let raw = unsafe { u.name };
+                        let len = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+                        String::from_utf8_lossy(&raw[..len]).into_owned()
+                    } else {
+                        let v = unsafe { u.value };
+                        v.to_string()
+                    };
+                    items.push((i, label));
+                }
+                i += (q.step as i64).max(1);
+            }
+        }
+        out.push(Description {
+            id: q.id,
+            typ: q.type_,
+            name,
+            minimum: q.minimum,
+            maximum: q.maximum,
+            step: q.step,
+            default: q.default_value,
+            flags: CtrlFlags::from(q.flags),
+            items,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mode_d_exposition_automatique() {
+        let items = |v: &[i64]| v.iter().map(|&k| (k, String::new())).collect::<Vec<_>>();
+        // Mode d'usine automatique (AUTO) : c'est lui qui revient.
+        assert_eq!(exposure_auto_mode(&items(&[0, 1, 3]), 0), Some(0));
+        // Mode d'usine en priorité d'ouverture (C920).
+        assert_eq!(exposure_auto_mode(&items(&[1, 3]), 3), Some(3));
+        // Mode d'usine manuel : la priorité d'ouverture, sinon un autre mode automatique.
+        assert_eq!(exposure_auto_mode(&items(&[0, 1, 3]), 1), Some(3));
+        assert_eq!(exposure_auto_mode(&items(&[1, 2]), 1), Some(2));
+        assert_eq!(exposure_auto_mode(&items(&[1]), 1), None);
     }
 }

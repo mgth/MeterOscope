@@ -71,7 +71,10 @@ pub(crate) fn list_devices() -> Vec<DeviceInfo> {
             };
             let name = info.human_name().trim().to_string();
             let name = if name.is_empty() { tr!("camera.default_name", n = index) } else { name };
-            DeviceInfo { index, name }
+            // Windows : lien symbolique du périphérique (stable, propre à
+            // chaque caméra) ; ailleurs l'identifiant donné par nokhwa.
+            let uid = Some(info.misc().trim().to_owned()).filter(|m| !m.is_empty()).unwrap_or_else(|| name.clone());
+            DeviceInfo { index, name, uid }
         })
         .collect()
 }
@@ -106,11 +109,20 @@ pub(crate) fn start(
 ) -> Result<JoinHandle<()>, CameraError> {
     init();
     let index = device.index;
+    let uid = device.uid.clone();
     let shared = publisher.shared.clone();
     // La caméra est créée dans le fil de capture (COM sous Windows) ;
     // le résultat de l'ouverture nous revient par ce canal.
     let (tx, rx) = sync_channel::<Result<(), String>>(1);
     let handle = spawn_capture(publisher, move |p| {
+        // Plages que nokhwa ne donne pas, lues avant qu'il n'ouvre la caméra.
+        #[cfg(windows)]
+        let ranges = if crate::controls_supported() { crate::windows_ranges::query(&uid, index) } else { Vec::new() };
+        #[cfg(not(windows))]
+        let ranges: Vec<(KnownCameraControl, i64, i64)> = {
+            let _ = &uid;
+            Vec::new()
+        };
         let request = RequestedFormat::with_formats(RequestedFormatType::AbsoluteHighestFrameRate, ALL_FORMATS);
         let opened = Camera::new(CameraIndex::Index(index), request).and_then(|mut cam| {
             let modes = cam.compatible_camera_formats()?.into_iter().map(|f| (to_mode(f), f)).collect();
@@ -143,7 +155,9 @@ pub(crate) fn start(
         let mut last_frame = Instant::now();
         let mut errors = 0u32;
         while !p.should_stop() {
-            p.service_controls(&mut NokhwaControls { cam: &mut cam });
+            if crate::controls_supported() {
+                p.service_controls(&mut NokhwaControls { cam: &mut cam, ranges: &ranges });
+            }
             match cam.frame() {
                 Ok(buf) => {
                     last_frame = Instant::now();
@@ -225,6 +239,9 @@ fn known_control(id: &str) -> Option<KnownCameraControl> {
 /// caméra tient en automatique est montré grisé.
 struct NokhwaControls<'a> {
     cam: &'a mut Camera,
+    /// Bornes des réglages que nokhwa rend sans minimum ni maximum
+    /// (exposition, mise au point, diaphragme sous Windows).
+    ranges: &'a [(KnownCameraControl, i64, i64)],
 }
 
 impl Driver for NokhwaControls<'_> {
@@ -238,6 +255,11 @@ impl Driver for NokhwaControls<'_> {
                 }
                 let (kind, value, default) = match *c.description() {
                     ControlValueDescription::IntegerRange { min, max, value, step, default } if max > min => {
+                        (ControlKind::Range { min, max, step: step.max(1) }, value, default)
+                    }
+                    // Sans bornes : seulement si on a pu les lire à part.
+                    ControlValueDescription::Integer { value, default, step } => {
+                        let &(_, min, max) = self.ranges.iter().find(|(k, _, _)| *k == c.control())?;
                         (ControlKind::Range { min, max, step: step.max(1) }, value, default)
                     }
                     ControlValueDescription::Boolean { value, default } => (ControlKind::Bool, value as i64, default as i64),
