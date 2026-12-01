@@ -61,8 +61,8 @@
   remplacé (une image collée ou capturée compte, même sans mesure). Une session proposée dans ce
   menu et laissée là est supprimée 30 jours après y avoir été affichée pour la première fois ;
   jamais avant d'avoir été vue. Une sauvegarde impossible est signalée dans la barre d'état.
-- Fenêtre des raccourcis clavier (F1) et « À propos » (version, licence, dépôt), par le bouton « ? »
-  de la barre d'état.
+- Fenêtre des raccourcis clavier (F1) et « À propos » (version, licence, dépôt, lien de soutien
+  Ko-fi), par le bouton « ? » de la barre d'état.
 
 ### Corrections
 

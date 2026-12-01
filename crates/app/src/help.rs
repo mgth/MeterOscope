@@ -25,6 +25,8 @@ const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// Version et licence, telles que déclarées par le paquet.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE: &str = env!("CARGO_PKG_LICENSE");
+/// Page de soutien au projet (la même que pour LittleBigMouse).
+const KOFI: &str = "https://ko-fi.com/mgth";
 
 #[derive(Default)]
 pub struct Help {
@@ -148,6 +150,9 @@ impl Help {
                 ui.add_space(8.0);
                 ui.label(tr!("about.license", license = LICENSE));
                 ui.hyperlink_to(REPOSITORY, REPOSITORY);
+                ui.add_space(8.0);
+                ui.label(tr!("about.support"));
+                ui.hyperlink_to(format!("☕ {}", tr!("about.kofi")), KOFI);
                 ui.add_space(6.0);
             });
         });
@@ -194,5 +199,6 @@ mod tests {
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         assert!(!VERSION.is_empty() && LICENSE == "GPL-3.0-or-later");
         assert!(REPOSITORY.starts_with("https://") && REPOSITORY.ends_with("MeterOscope"));
+        assert!(KOFI.starts_with("https://ko-fi.com/"));
     }
 }
