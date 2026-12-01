@@ -196,9 +196,11 @@ pub enum Shape {
         #[serde(default)]
         result: Option<crate::profile::ProfileResult>,
     },
-    /// Annotation : texte (une ou plusieurs lignes) centré sur `p`.
+    /// Annotation : texte centré sur `p`. Plusieurs lignes séparées par `\n`
+    /// (une seule chaîne dans le projet), centrées les unes sous les autres.
     Text { p: Pt, text: String },
-    /// Annotation : flèche de la base `a` vers la pointe `b`, texte facultatif à la base.
+    /// Annotation : flèche de la base `a` vers la pointe `b`, texte facultatif
+    /// (une ou plusieurs lignes, comme [`Shape::Text`]) à la base.
     Arrow {
         a: Pt,
         b: Pt,

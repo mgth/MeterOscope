@@ -9,6 +9,8 @@ use meteroscope_core::geometry::{
     self as geo, arc_from_3_points, ellipse_outline, ellipse_semi_axes, foot_on_line, line_angle_vertex,
     parallel_through, rect_corners,
 };
+use egui::Galley;
+use meteroscope_core::label::{LINE_PITCH, label_lines};
 use meteroscope_core::scale_bar::TARGET_FRACTION;
 use meteroscope_core::{Calibration, Corner, Pt, Shape, scale_bar};
 
@@ -23,6 +25,8 @@ fn pt(p: Pos2) -> Pt {
 fn pos(p: Pt) -> Pos2 {
     pos2(p.x as f32, p.y as f32)
 }
+
+use std::sync::Arc;
 
 /// Contour sombre sous les traits, pour rester lisible sur toute photo.
 const HALO: Color32 = Color32::from_rgba_premultiplied(0, 0, 0, 170);
@@ -203,14 +207,33 @@ pub fn label_anchor(shape: &Shape, xf: Xf) -> (Pos2, Align2) {
     }
 }
 
-/// Étiquette sur fond sombre. Renvoie son rectangle écran.
+/// Taille du texte d'une étiquette (sans la marge), et ses lignes mises en
+/// page : comme dans les exports, chacune est centrée sous la précédente,
+/// à [`LINE_PITCH`] fois la taille du texte.
+fn label_galleys(p: &Painter, text: &str, color: Color32) -> (Vec2, Vec<Arc<Galley>>) {
+    let galleys: Vec<_> =
+        label_lines(text).into_iter().map(|l| p.layout_no_wrap(l.to_owned(), FontId::proportional(LABEL_FONT), color)).collect();
+    let w = galleys.iter().map(|g| g.size().x).fold(0.0, f32::max);
+    let first = galleys.first().map_or(0.0, |g| g.size().y);
+    let h = first + galleys.len().saturating_sub(1) as f32 * LABEL_FONT * LINE_PITCH;
+    (vec2(w, h), galleys)
+}
+
+/// Étiquette sur fond sombre, d'une ou plusieurs lignes. Renvoie son
+/// rectangle écran (vide sans texte : rien n'est dessiné).
 pub fn label(p: &Painter, pos: Pos2, align: Align2, text: &str, color: Color32, strong: bool) -> Rect {
-    let galley = p.layout_no_wrap(text.to_owned(), FontId::proportional(LABEL_FONT), color);
+    let (size, galleys) = label_galleys(p, text, color);
+    if galleys.is_empty() {
+        return Rect::from_min_size(pos, Vec2::ZERO);
+    }
     let pad = vec2(5.0, 2.0);
-    let rect = align.anchor_size(pos, galley.size() + pad * 2.0);
+    let rect = align.anchor_size(pos, size + pad * 2.0);
     let bg = if strong { Color32::from_black_alpha(220) } else { Color32::from_black_alpha(165) };
     p.rect(rect, CornerRadius::same(4), bg, Stroke::new(1.0, color.gamma_multiply(0.7)), StrokeKind::Inside);
-    p.galley(rect.min + pad, galley, color);
+    for (i, g) in galleys.into_iter().enumerate() {
+        let at = pos2(rect.center().x - g.size().x / 2.0, rect.min.y + pad.y + i as f32 * LABEL_FONT * LINE_PITCH);
+        p.galley(at, g, color);
+    }
     rect
 }
 
@@ -371,7 +394,7 @@ pub fn paint_shape(p: &Painter, xf: Xf, shape: &Shape, color: Color32, width: f3
         }
         // Le texte est dessiné comme une étiquette ; sans texte, un simple point.
         Shape::Text { p: q, text } => {
-            if text.is_empty() {
+            if text.trim().is_empty() {
                 dot(p, s(*q), color, width);
             }
         }
@@ -663,5 +686,26 @@ mod tests {
         assert!(pos.y > 5.0 && pos.x.abs() < 1e-3, "{pos:?}");
         let (pos, _) = label_anchor(&Shape::Parallel { a: Pt::new(0., 0.), b: Pt::new(10., 0.), p: Pt::new(3., 6.) }, xf);
         assert!((pos.y - 3.0).abs() < 1.0 && pos.x != 5.0, "{pos:?}");
+    }
+
+    /// Étiquette de trois lignes : centrées les unes sous les autres, à
+    /// l'interligne des exports ; sans texte, rien.
+    #[test]
+    fn etiquette_sur_plusieurs_lignes() {
+        let ctx = egui::Context::default();
+        let mut rects = None;
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let p = ui.painter();
+            let one = label(p, pos2(100.0, 100.0), Align2::CENTER_CENTER, "Fissure", Color32::RED, false);
+            let three = label(p, pos2(100.0, 100.0), Align2::CENTER_CENTER, "Fissure\nligne 2\nzone B", Color32::RED, false);
+            let none = label(p, pos2(100.0, 100.0), Align2::CENTER_CENTER, "\n\n", Color32::RED, false);
+            rects = Some((one, three, none));
+        });
+        out.textures_delta.clear();
+        let (one, three, none) = rects.unwrap();
+        assert!((three.height() - one.height() - 2.0 * LABEL_FONT * LINE_PITCH).abs() < 0.01, "{one:?} {three:?}");
+        assert!((three.center().y - 100.0).abs() < 0.01 && (three.center().x - 100.0).abs() < 0.01);
+        assert!(three.width() >= one.width());
+        assert_eq!(none.size(), Vec2::ZERO);
     }
 }

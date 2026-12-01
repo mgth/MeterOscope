@@ -295,6 +295,68 @@ mod tests {
         }
     }
 
+    /// Texte de trois lignes : trois bandes de texte blanc, centrées sur le
+    /// point, dans une même boîte ; seulement des retours à la ligne : un point.
+    #[test]
+    fn texte_sur_plusieurs_lignes() {
+        meteroscope_i18n::set_language("fr");
+        let img = RgbaImage::from_pixel(640, 480, Rgba([90, 90, 90, 255]));
+        // Bandes de rangées consécutives contenant du texte blanc autour du
+        // point : une par ligne de texte dessinée.
+        let render = |text: &str| {
+            let mut doc = Document::new();
+            doc.add(Shape::Text { p: Pt::new(320., 240.), text: text.into() });
+            render_annotated(&img, &doc)
+        };
+        let white = |out: &RgbaImage, x: u32, y: u32| out.get_pixel(x, y).0[..3].iter().all(|&c| c > 220);
+        let bands = |out: &RgbaImage| {
+            let mut bands: Vec<(u32, u32)> = vec![];
+            for y in (150..330u32).filter(|&y| (200..440u32).any(|x| white(out, x, y))) {
+                match bands.last_mut() {
+                    Some(b) if y == b.1 + 1 => b.1 = y,
+                    _ => bands.push((y, y)),
+                }
+            }
+            bands
+        };
+        // Latin seulement : la police embarquée, quelles que soient celles
+        // du système. Lignes sans jambage (et des capitales au milieu, aux traits continus)
+        // alignées en bas sur leur ligne de base.
+        let out = render("Fissure\nHE\nzone B");
+        let b = bands(&out);
+        assert_eq!(b.len(), 3, "{b:?}");
+        // Interligne régulier, en proportion de la taille du texte.
+        let size = Metrics::new(640.0, 480.0).text;
+        let pitch = size * meteroscope_core::label::LINE_PITCH;
+        for i in 0..2 {
+            assert!(((b[i + 1].1 as f32 - b[i].1 as f32) - pitch).abs() < 2.0, "{b:?} {pitch}");
+        }
+        // Le bloc est centré verticalement sur le point (à l'arrondi des glyphes près).
+        let mid = (b[0].0 + b[2].1) as f32 / 2.0;
+        assert!((mid - 240.0).abs() < 6.0, "{mid}");
+        // Les lignes sont centrées horizontalement.
+        let span = |out: &RgbaImage, (y0, y1): (u32, u32)| {
+            let xs: Vec<u32> = (200..440u32).filter(|&x| (y0..=y1).any(|y| white(out, x, y))).collect();
+            (xs[0], xs[xs.len() - 1])
+        };
+        for &band in &b {
+            let (x0, x1) = span(&out, band);
+            assert!(((x0 + x1) as f32 / 2.0 - 320.0).abs() < 3.0, "{band:?} {x0}..{x1}");
+        }
+        assert!(span(&out, b[1]).0 > span(&out, b[0]).0 + 4);
+        // Japonais, si une police du système le couvre : trois lignes aussi.
+        if fonts::index_for('亀') != 0 {
+            assert_eq!(bands(&render("Fissure\n亀裂\nzone B")).len(), 3);
+        }
+        // Un texte fait de retours à la ligne est dessiné comme un texte vide.
+        let only = |text: &str| {
+            let mut d = Document::new();
+            d.add(Shape::Text { p: Pt::new(100., 100.), text: text.into() });
+            render_annotated(&img, &d)
+        };
+        assert!(only("\n \n") == only("") && only("") != img);
+    }
+
     #[test]
     fn nouvelles_formes_dessinees() {
         meteroscope_i18n::set_language("fr");

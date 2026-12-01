@@ -337,6 +337,90 @@ fn texte_saisi_sur_place() {
     assert_eq!(h.state().doc.measurements[0].shape.annotation_text(), Some("Fissure à gauche"));
 }
 
+fn press_shift_enter(h: &mut Harness<'_, St>) {
+    for pressed in [true, false] {
+        h.event(Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::SHIFT });
+    }
+    h.step();
+    h.step();
+}
+
+/// Les polices du système (japonais…) ne sont pas chargées ici : écrire en
+/// latin ; le japonais est vérifié dans les exports et dans l'application.
+#[test]
+fn texte_sur_plusieurs_lignes() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    h.state_mut().canvas.set_tool(Tool::Draw(ShapeKind::Text));
+    click(&mut h, 50.0, 40.0);
+    h.step();
+    type_text(&mut h, "Fissure");
+    let one = h.state().canvas.annot.field.unwrap();
+    // Maj+Entrée : nouvelle ligne, la saisie continue et le champ grandit.
+    press_shift_enter(&mut h);
+    assert!(h.state().canvas.is_editing_text() && h.state().doc.measurements.is_empty());
+    type_text(&mut h, "ligne 2");
+    press_shift_enter(&mut h);
+    type_text(&mut h, "zone B");
+    let three = h.state().canvas.annot.field.unwrap();
+    assert!(three.height() > one.height() + 20.0, "{one:?} → {three:?}");
+    // Entrée seule valide : un seul pas d'annulation.
+    press_key(&mut h, Key::Enter);
+    let st = h.state();
+    assert!(!st.canvas.is_editing_text());
+    assert_eq!(st.doc.measurements[0].shape.annotation_text(), Some("Fissure\nligne 2\nzone B"));
+    assert!(h.state_mut().doc.undo());
+    assert!(h.state().doc.measurements.is_empty() && !h.state().doc.can_undo());
+    assert!(h.state_mut().doc.redo());
+
+    // Modifier : le texte revient avec ses lignes ; ajouter une ligne puis
+    // valider fait un seul pas d'annulation.
+    h.state_mut().canvas.set_tool(Tool::Select);
+    click(&mut h, 50.0, 40.0);
+    click(&mut h, 50.0, 40.0);
+    h.step();
+    assert!(h.state().canvas.is_editing_text());
+    h.event(Event::Key { key: Key::End, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL });
+    h.step();
+    press_shift_enter(&mut h);
+    type_text(&mut h, "fin");
+    press_key(&mut h, Key::Enter);
+    assert_eq!(h.state().doc.measurements[0].shape.annotation_text(), Some("Fissure\nligne 2\nzone B\nfin"));
+    assert!(h.state_mut().doc.undo());
+    assert_eq!(h.state().doc.measurements[0].shape.annotation_text(), Some("Fissure\nligne 2\nzone B"));
+
+    // Seulement des retours à la ligne : rien n'est créé.
+    h.state_mut().canvas.set_tool(Tool::Draw(ShapeKind::Text));
+    click(&mut h, 150.0, 80.0);
+    h.step();
+    press_shift_enter(&mut h);
+    press_shift_enter(&mut h);
+    press_key(&mut h, Key::Enter);
+    assert_eq!(h.state().doc.measurements.len(), 1);
+}
+
+/// Texte plus large que la vue : le champ revient à la ligne, et sa zone de
+/// clics couvre toutes ses rangées (un clic dedans ne valide pas la saisie).
+#[test]
+fn champ_plus_large_que_la_vue() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    h.state_mut().canvas.set_tool(Tool::Draw(ShapeKind::Text));
+    click(&mut h, 100.0, 50.0);
+    h.step();
+    type_text(&mut h, &"fissure ".repeat(60));
+    h.step();
+    let field = h.state().canvas.annot.field.unwrap();
+    // Au moins quatre rangées de 13 px (480 caractères, vue de 800 px).
+    assert!(field.height() > 4.0 * 13.0, "{field:?}");
+    // Dans la dernière rangée.
+    let low = Pos2::new(field.center().x, field.bottom() - 12.0);
+    button(&mut h, low, PointerButton::Primary, true);
+    button(&mut h, low, PointerButton::Primary, false);
+    h.step();
+    assert!(h.state().canvas.is_editing_text() && h.state().doc.measurements.is_empty());
+}
+
 #[test]
 fn fleche_et_texte_facultatif() {
     meteroscope_i18n::set_language("fr");

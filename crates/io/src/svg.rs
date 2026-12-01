@@ -222,4 +222,42 @@ mod tests {
         assert_eq!(n(-0.001), "0");
         assert_eq!((n(2.25), n(3.1)), ("2.25".to_owned(), "3.1".to_owned()));
     }
+
+    /// Texte de trois lignes : un `<text>` par ligne (Inkscape ne respecte
+    /// `textLength` que sur lui), caractères spéciaux échappés ; seulement
+    /// des retours à la ligne : rien.
+    #[test]
+    fn texte_sur_plusieurs_lignes() {
+        use meteroscope_core::{Pt, Shape};
+        meteroscope_i18n::set_language("fr");
+        let img = RgbaImage::from_pixel(640, 480, image::Rgba([90, 90, 90, 255]));
+        let mut doc = Document::new();
+        let t = doc.add(Shape::Text { p: Pt::new(320., 240.), text: "Pièce <A> & \"B\"\n亀裂\n\nzone B".into() });
+        let f = doc.add(Shape::Arrow { a: Pt::new(50., 400.), b: Pt::new(300., 400.), text: "base\nici".into() });
+        doc.add(Shape::Text { p: Pt::new(100., 100.), text: "\n \n".into() });
+        let svg = svg_string(&img, &doc, &SvgBackground::None).unwrap();
+        let x = roxmltree::Document::parse(&svg).expect("XML bien formé");
+        let group = |id: u64| x.descendants().find(|n| n.attribute("id") == Some(&format!("m{id}"))).unwrap();
+        let lines = |id: u64| -> Vec<(String, f64, f64)> {
+            group(id)
+                .descendants()
+                .filter(|n| n.has_tag_name("text"))
+                .map(|n| {
+                    let a = |k| n.attribute(k).unwrap().parse::<f64>().unwrap();
+                    (n.text().unwrap().to_owned(), a("x"), a("y"))
+                })
+                .collect()
+        };
+        let l = lines(t);
+        // La ligne vide garde sa place mais n'a pas d'élément.
+        assert_eq!(l.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Pièce <A> & \"B\"", "亀裂", "zone B"]);
+        let pitch = l[1].2 - l[0].2;
+        assert!(pitch > 0.0 && ((l[2].2 - l[1].2) - 2.0 * pitch).abs() < 0.01, "{l:?}");
+        // Centrées : la ligne courte commence plus à droite.
+        assert!(l[1].1 > l[0].1);
+        assert_eq!(lines(f).len(), 2);
+        assert!(svg.contains("Pièce &lt;A&gt; &amp; &quot;B&quot;"));
+        // Le texte blanc seul n'a pas d'étiquette.
+        assert_eq!(x.descendants().filter(|n| n.has_tag_name("text")).count(), 5);
+    }
 }

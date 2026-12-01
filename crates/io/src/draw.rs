@@ -12,6 +12,7 @@ use crate::render::text_width;
 use crate::rotate::Frame;
 use meteroscope_core::geometry as geo;
 use meteroscope_core::scale_bar::TARGET_FRACTION;
+use meteroscope_core::label::{LINE_PITCH, label_lines};
 use meteroscope_core::{Corner, Document, Measurement, Pt, Shape, label_text, marker_labels};
 
 /// Point de la surface (pixels).
@@ -139,13 +140,11 @@ fn arrow_head(a: P2, b: P2, line: f32) -> Option<(f32, [P2; 3])> {
 /// plusieurs lignes.
 fn label_size(s: &str, size: f32) -> (f32, f32) {
     let pad = size * 0.35;
-    let width = s.lines().map(|l| text_width(l, size)).fold(0.0, f32::max);
-    let extra = s.lines().count().saturating_sub(1) as f32;
+    let lines = label_lines(s);
+    let width = lines.iter().map(|l| text_width(l, size)).fold(0.0, f32::max);
+    let extra = lines.len().saturating_sub(1) as f32;
     (width + 2.0 * pad, size * 1.1 + pad + extra * size * LINE_PITCH)
 }
-
-/// Interligne des étiquettes de plusieurs lignes, en em.
-const LINE_PITCH: f32 = 1.2;
 
 /// Le dessin lui-même, écrit une fois pour toutes les surfaces.
 struct Pencil<'a, S: Surface> {
@@ -215,7 +214,8 @@ impl<'a, S: Surface> Pencil<'a, S> {
     /// Étiquette : texte blanc sur fond sombre arrondi, liseré de couleur,
     /// centrée en (cx, cy) et ramenée dans l'image. Sans texte, rien.
     fn label(&mut self, s: &str, cx: f32, cy: f32, size: f32, accent: [u8; 3]) {
-        if s.is_empty() {
+        let lines = label_lines(s);
+        if lines.is_empty() {
             return;
         }
         let (bw, bh) = label_size(s, size);
@@ -226,7 +226,10 @@ impl<'a, S: Surface> Pencil<'a, S> {
         let one = size * 1.1 + size * 0.35;
         let frame = Geom::Rect { x: x0, y: y0, w: bw, h: bh, r: one * 0.22 };
         self.s.paint(&frame, Some(LABEL_BG), pen(rgb(accent, 230), (line * 0.5).max(1.0)));
-        for (i, l) in s.lines().enumerate() {
+        // Chaque ligne centrée sous la précédente ; une ligne vide garde sa
+        // place. Un texte par ligne : en SVG, `textLength` n'est respecté
+        // (Inkscape) que sur un `<text>`, pas sur un `<tspan>`.
+        for (i, l) in lines.into_iter().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
             // Centrage vertical sur la hauteur des capitales/chiffres (~0,7 em).
             let baseline = y0 + one / 2.0 + size * 0.35 + i as f32 * size * LINE_PITCH;
             let tw = text_width(l, size);
@@ -422,8 +425,8 @@ impl<'a, S: Surface> Pencil<'a, S> {
                 let d = std::f32::consts::FRAC_1_SQRT_2;
                 self.label_beside(label, at, (d, -d), r + halo, size * 0.85, color);
             }
-            Shape::Text { p, text } => {
-                if text.is_empty() {
+            Shape::Text { p, .. } => {
+                if label.is_empty() {
                     self.handle(*p, color);
                 } else {
                     let at = p32(*p);
