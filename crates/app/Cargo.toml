@@ -24,6 +24,10 @@ serde.workspace = true
 # Lecture du presse-papiers (image, liste de fichiers) ; déjà tiré par egui-winit.
 arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
 
+[dev-dependencies]
+# Vérifie que les SVG de série sont du XML bien formé (déjà dans l'arbre via fontique).
+roxmltree = "0.21"
+
 # Formats du presse-papiers Windows (PNG ou bitmap) ; déjà tiré par arboard.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_DataExchange"] }
