@@ -5,6 +5,21 @@ use crate::calibration::Calibration;
 use crate::measure::{Measurement, Shape, format_number};
 use std::collections::HashMap;
 
+/// Interligne des étiquettes de plusieurs lignes, en fraction de la taille
+/// du texte : le même à l'écran et dans les exports.
+pub const LINE_PITCH: f32 = 1.2;
+
+/// Lignes d'une étiquette, telles qu'elles sont dessinées partout : une par
+/// retour à la ligne (`\n` ou `\r\n`), lignes vides du milieu comprises. Un
+/// texte vide ou fait seulement d'espaces et de retours à la ligne n'en a
+/// aucune : pas d'étiquette.
+pub fn label_lines(s: &str) -> Vec<&str> {
+    if s.trim().is_empty() {
+        return Vec::new();
+    }
+    s.trim_end_matches(['\n', '\r']).lines().collect()
+}
+
 /// Texte de l'étiquette d'une forme. `marker_no` : numéro du marqueur (les
 /// exports lui préfèrent [`marker_labels`], qui reste lisible après un
 /// renommage). Vide quand il n'y a rien à afficher.
@@ -12,6 +27,8 @@ pub fn label_text(shape: &Shape, cal: &Calibration, marker_no: usize) -> String 
     let v = shape.values(cal);
     match shape {
         Shape::Marker { .. } => marker_no.to_string(),
+        // Une annotation faite seulement de blancs n'a pas d'étiquette.
+        Shape::Text { text, .. } | Shape::Arrow { text, .. } if text.trim().is_empty() => String::new(),
         Shape::Text { text, .. } | Shape::Arrow { text, .. } => text.clone(),
         Shape::Rect { .. } if v.len() >= 3 => {
             format!("{} × {} {}\n{}", format_number(v[1].value), format_number(v[2].value), v[1].unit, v[0].text())
@@ -108,5 +125,18 @@ mod tests {
         // Droite réduite à un point : pas de valeur, pas d'étiquette.
         let pl = Shape::PointLine { a: Pt::new(1., 1.), b: Pt::new(1., 1.), p: Pt::new(5., 5.) };
         assert_eq!(label_text(&pl, &cal, 0), "");
+        // Annotation sur plusieurs lignes : le texte tel quel ; seulement
+        // des retours à la ligne : rien.
+        let t = |s: &str| Shape::Text { p: Pt::default(), text: s.to_owned() };
+        assert_eq!(label_text(&t("Fissure\n亀裂"), &cal, 0), "Fissure\n亀裂");
+        assert_eq!(label_text(&t("\n \n"), &cal, 0), "");
+    }
+
+    #[test]
+    fn lignes_des_etiquettes() {
+        assert_eq!(label_lines("a\n\nb"), ["a", "", "b"]);
+        assert_eq!(label_lines("a\r\nb\n"), ["a", "b"]);
+        assert_eq!(label_lines("un"), ["un"]);
+        assert!(label_lines("").is_empty() && label_lines("\n\n").is_empty() && label_lines(" \r\n ").is_empty());
     }
 }

@@ -203,7 +203,7 @@
   "hint.snapped": "Przyciągnięto: {target} (Alt: swobodnie)",
   "hint.straighten.end": "Kliknij koniec linii: zdjęcie obróci się, aby była pozioma lub pionowa",
   "hint.straighten.start": "Wyprostuj: kliknij początek linii, która powinna być pozioma lub pionowa (lub przeciągnij od końca do końca)",
-  "hint.text": "Kliknij, gdzie ma być tekst, a potem go wpisz (Enter, aby zatwierdzić)",
+  "hint.text": "Kliknij, gdzie ma być tekst, a potem go wpisz (Enter, aby zatwierdzić, Shift+Enter, aby przejść do nowej linii)",
   "image.bad_parameter": "nieprawidłowy parametr ({detail})",
   "image.brightness": "Jasność",
   "image.contrast": "Kontrast",

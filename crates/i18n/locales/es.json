@@ -203,7 +203,7 @@
   "hint.snapped": "Imantado: {target} (Alt: libre)",
   "hint.straighten.end": "Haga clic en el final de la línea: la foto girará para dejarla horizontal o vertical",
   "hint.straighten.start": "Enderezar: haga clic en el inicio de una línea que debe ser horizontal o vertical (o arrastre de un extremo a otro)",
-  "hint.text": "Haga clic donde irá el texto y escríbalo (Intro para confirmar)",
+  "hint.text": "Haga clic donde irá el texto y escríbalo (Intro para confirmar, Mayús+Intro para una nueva línea)",
   "image.bad_parameter": "parámetro no válido ({detail})",
   "image.brightness": "Brillo",
   "image.contrast": "Contraste",

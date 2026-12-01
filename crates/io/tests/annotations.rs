@@ -62,12 +62,17 @@ fn projet_annotations_et_groupes() {
     let d = test_dir("annotations_groupes");
     let mut doc = Document::new();
     let a = doc.add(Shape::Length { a: Pt::new(0., 0.), b: Pt::new(10., 0.) });
-    let t = doc.add(Shape::Text { p: Pt::new(5., 5.), text: "Défaut — 欠陥 결함".into() });
+    let t = doc.add(Shape::Text { p: Pt::new(5., 5.), text: "Défaut —\n欠陥 결함\n\nfin".into() });
     let f = doc.add(Shape::Arrow { a: Pt::new(1., 1.), b: Pt::new(9., 9.), text: "ici".into() });
     doc.set_group(&[a, f], "Zone 1");
     doc.get_mut(t).unwrap().visible = false;
     let path = d.join("p.meteroscope");
     save_project(&Project { image_path: None, document: doc.clone() }, &path).unwrap();
+    // Plusieurs lignes : une seule chaîne avec `\n`, dans un projet que la
+    // 1.1.0 refuse (elle ne connaît pas les annotations).
+    let raw = std::fs::read_to_string(&path).unwrap();
+    assert!(raw.contains(r#""text": "Défaut —\n欠陥 결함\n\nfin""#), "{raw}");
+    assert!(raw.contains("\"version\": 2"), "{raw}");
     let back = load_project(&path).unwrap().document;
     assert_eq!(back.measurements, doc.measurements);
     assert_eq!(back.groups(), vec!["Zone 1"]);

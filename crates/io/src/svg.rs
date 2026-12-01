@@ -10,7 +10,7 @@
 //! la largeur calculée avec nos polices (`textLength`), quelle que soit la
 //! police du lecteur : il tient toujours dans sa boîte.
 
-use crate::draw::{Geom, Metrics, Pen, Rgba, Surface, draw_measurements, draw_scale_bar};
+use crate::draw::{Geom, Metrics, Pen, Rgba, Surface, TextLine, draw_measurements, draw_scale_bar};
 use crate::fonts;
 use crate::rotate::Frame;
 use anyhow::{Context, Result};
@@ -137,6 +137,23 @@ impl Surface for Svg {
         );
     }
 
+    /// Une étiquette de plusieurs lignes : un seul `<text>`, une ligne par
+    /// `<tspan>` placé et ajusté comme le serait une ligne seule.
+    fn text_lines(&mut self, lines: &[TextLine], size: f32) {
+        let all: String = lines.iter().map(|l| l.s).collect();
+        let mut o = format!(
+            "<text font-family=\"{}\" font-size=\"{}\" fill=\"#ffffff\" stroke=\"#ffffff\" stroke-width=\"{}\">",
+            xml_escape(&fonts::css_families(&all)),
+            n(size),
+            n(size * 0.035)
+        );
+        for l in lines {
+            let fit = if l.width > 0.0 { format!(" textLength=\"{}\" lengthAdjust=\"spacingAndGlyphs\"", n(l.width)) } else { String::new() };
+            let _ = write!(o, "<tspan x=\"{}\" y=\"{}\"{fit}>{}</tspan>", n(l.x), n(l.y), xml_escape(l.s));
+        }
+        let _ = writeln!(self.out, "{o}</text>");
+    }
+
     fn open(&mut self, m: &Measurement) {
         self.out.push_str(&group_open(m));
     }
@@ -221,5 +238,47 @@ mod tests {
         assert_eq!(n(1.0), "1");
         assert_eq!(n(-0.001), "0");
         assert_eq!((n(2.25), n(3.1)), ("2.25".to_owned(), "3.1".to_owned()));
+    }
+
+    /// Texte de trois lignes : un `<text>`, une ligne par `<tspan>`, les
+    /// caractères spéciaux échappés ; seulement des retours à la ligne : rien.
+    #[test]
+    fn texte_sur_plusieurs_lignes() {
+        meteroscope_i18n::set_language("fr");
+        let img = RgbaImage::from_pixel(640, 480, image::Rgba([90, 90, 90, 255]));
+        let mut doc = Document::new();
+        let t = doc.add(meteroscope_core::Shape::Text { p: meteroscope_core::Pt::new(320., 240.), text: "Pièce <A> & \"B\"\n亀裂\n\nzone B".into() });
+        let f = doc.add(meteroscope_core::Shape::Arrow {
+            a: meteroscope_core::Pt::new(50., 400.),
+            b: meteroscope_core::Pt::new(300., 400.),
+            text: "base\nici".into(),
+        });
+        doc.add(meteroscope_core::Shape::Text { p: meteroscope_core::Pt::new(100., 100.), text: "\n \n".into() });
+        let svg = svg_string(&img, &doc, &SvgBackground::None).unwrap();
+        let x = roxmltree::Document::parse(&svg).expect("XML bien formé");
+        let group = |id: u64| x.descendants().find(|n| n.attribute("id") == Some(&format!("m{id}"))).unwrap();
+        let lines = |id: u64| -> Vec<(String, f64, f64)> {
+            let texts: Vec<_> = group(id).descendants().filter(|n| n.has_tag_name("text")).collect();
+            assert_eq!(texts.len(), 1);
+            texts[0]
+                .children()
+                .filter(|n| n.has_tag_name("tspan"))
+                .map(|n| {
+                    let a = |k| n.attribute(k).unwrap().parse::<f64>().unwrap();
+                    (n.text().unwrap().to_owned(), a("x"), a("y"))
+                })
+                .collect()
+        };
+        let l = lines(t);
+        // La ligne vide garde sa place mais n'a pas de `<tspan>`.
+        assert_eq!(l.iter().map(|l| l.0.as_str()).collect::<Vec<_>>(), ["Pièce <A> & \"B\"", "亀裂", "zone B"]);
+        let pitch = l[1].2 - l[0].2;
+        assert!(pitch > 0.0 && ((l[2].2 - l[1].2) - 2.0 * pitch).abs() < 0.01, "{l:?}");
+        // Centrées : la ligne courte commence plus à droite.
+        assert!(l[1].1 > l[0].1);
+        assert_eq!(lines(f).len(), 2);
+        assert!(svg.contains("Pièce &lt;A&gt; &amp; &quot;B&quot;"));
+        // Le texte blanc seul n'a pas d'étiquette.
+        assert_eq!(x.descendants().filter(|n| n.has_tag_name("text")).count(), 2);
     }
 }

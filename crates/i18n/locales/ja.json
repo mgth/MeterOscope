@@ -203,7 +203,7 @@
   "hint.snapped": "スナップ：{target}（Alt：解除）",
   "hint.straighten.end": "線の終点をクリック：写真が回転して線が水平または垂直になります",
   "hint.straighten.start": "水平補正：水平または垂直であるべき線の始点をクリック（または端から端までドラッグ）",
-  "hint.text": "テキストを置く位置をクリックして入力します（Enter で確定）",
+  "hint.text": "テキストを置く位置をクリックして入力します（Enter で確定、Shift+Enter で改行）",
   "image.bad_parameter": "無効なパラメーター（{detail}）",
   "image.brightness": "明るさ",
   "image.contrast": "コントラスト",

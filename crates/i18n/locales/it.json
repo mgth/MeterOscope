@@ -203,7 +203,7 @@
   "hint.snapped": "Agganciato: {target} (Alt: libero)",
   "hint.straighten.end": "Fai clic sulla fine della linea: la foto ruoterà per renderla orizzontale o verticale",
   "hint.straighten.start": "Raddrizza: fai clic sull'inizio di una linea che deve essere orizzontale o verticale (o trascina da un capo all'altro)",
-  "hint.text": "Fare clic dove mettere il testo, poi digitarlo (Invio per confermare)",
+  "hint.text": "Fare clic dove mettere il testo, poi digitarlo (Invio per confermare, Maiusc+Invio per andare a capo)",
   "image.bad_parameter": "parametro non valido ({detail})",
   "image.brightness": "Luminosità",
   "image.contrast": "Contrasto",

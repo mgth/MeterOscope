@@ -203,7 +203,7 @@
   "hint.snapped": "Snapped to {target} (Alt: free)",
   "hint.straighten.end": "Click the end of the line: the photo will rotate to make it horizontal or vertical",
   "hint.straighten.start": "Straighten: click the start of a line that should be horizontal or vertical (or drag from end to end)",
-  "hint.text": "Click where the text goes, then type it (Enter to confirm)",
+  "hint.text": "Click where the text goes, then type it (Enter to confirm, Shift+Enter for a new line)",
   "image.bad_parameter": "invalid parameter ({detail})",
   "image.brightness": "Brightness",
   "image.contrast": "Contrast",

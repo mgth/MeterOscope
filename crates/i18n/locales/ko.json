@@ -203,7 +203,7 @@
   "hint.snapped": "스냅: {target} (Alt: 자유롭게)",
   "hint.straighten.end": "선의 끝점을 클릭하세요: 사진이 회전하여 선이 수평 또는 수직이 됩니다",
   "hint.straighten.start": "수평 보정: 수평 또는 수직이어야 하는 선의 시작점을 클릭하세요(또는 끝에서 끝까지 드래그)",
-  "hint.text": "텍스트를 놓을 곳을 클릭한 뒤 입력하세요(Enter로 확인)",
+  "hint.text": "텍스트를 놓을 곳을 클릭한 뒤 입력하세요(Enter로 확인, Shift+Enter로 줄 바꿈)",
   "image.bad_parameter": "잘못된 매개변수({detail})",
   "image.brightness": "밝기",
   "image.contrast": "대비",

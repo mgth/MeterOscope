@@ -203,7 +203,7 @@
   "hint.snapped": "已吸附：{target}（Alt：自由）",
   "hint.straighten.end": "单击该线的终点：照片将旋转，使其变为水平或垂直",
   "hint.straighten.start": "校正：单击一条应为水平或垂直的线的起点（或从一端拖到另一端）",
-  "hint.text": "点击放置文字的位置，然后输入（按 Enter 确认）",
+  "hint.text": "点击放置文字的位置，然后输入（按 Enter 确认，Shift+Enter 换行）",
   "image.bad_parameter": "参数无效（{detail}）",
   "image.brightness": "亮度",
   "image.contrast": "对比度",

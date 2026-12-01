@@ -203,7 +203,7 @@
   "hint.snapped": "Eingerastet: {target} (Alt: frei)",
   "hint.straighten.end": "Klicken Sie auf das Ende der Linie: Das Foto wird gedreht, bis sie waagrecht oder senkrecht ist",
   "hint.straighten.start": "Ausrichten: Klicken Sie auf den Anfang einer Linie, die waagrecht oder senkrecht sein soll (oder ziehen Sie von Ende zu Ende)",
-  "hint.text": "Klicken Sie, wo der Text stehen soll, und tippen Sie ihn (Eingabe zum Bestätigen)",
+  "hint.text": "Klicken Sie, wo der Text stehen soll, und tippen Sie ihn (Eingabe zum Bestätigen, Umschalt+Eingabe für eine neue Zeile)",
   "image.bad_parameter": "ungültiger Parameter ({detail})",
   "image.brightness": "Helligkeit",
   "image.contrast": "Kontrast",

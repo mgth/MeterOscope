@@ -203,7 +203,7 @@
   "hint.snapped": "Aimanté : {target} (Alt : libre)",
   "hint.straighten.end": "Cliquez la fin de la ligne : la photo pivotera pour la rendre horizontale ou verticale",
   "hint.straighten.start": "Redresser : cliquez le début d'une ligne qui doit être horizontale ou verticale (ou glissez d'un bout à l'autre)",
-  "hint.text": "Cliquez où placer le texte, puis saisissez-le (Entrée pour valider)",
+  "hint.text": "Cliquez où placer le texte, puis saisissez-le (Entrée pour valider, Maj+Entrée pour aller à la ligne)",
   "image.bad_parameter": "paramètre invalide ({detail})",
   "image.brightness": "Luminosité",
   "image.contrast": "Contraste",

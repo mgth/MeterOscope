@@ -11,7 +11,8 @@
   d'intensité et la largeur entre deux bords repérés au sous-pixel ; courbe exportable en CSV.
 - Inclinaison (I) : angle de 0 à 90° entre deux segments éloignés.
 - Rectangles inclinés : poignée de rotation, et nouvel outil rectangle par trois points (O).
-- Annotations : texte (X) et flèche (F), saisis directement sur l'image.
+- Annotations : texte (X) et flèche (F), saisis directement sur l'image ; Maj+Entrée passe à la
+  ligne, et le texte garde ses lignes à l'écran comme dans l'image annotée, le SVG et le PDF.
 - Palette regroupée : les outils semblables partagent un bouton, chacun garde son raccourci ;
   l'outil montré par chaque groupe est retenu d'un lancement à l'autre.
 - Épaisseur des traits réglable dans la barre d'état.

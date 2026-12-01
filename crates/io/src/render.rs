@@ -295,6 +295,51 @@ mod tests {
         }
     }
 
+    /// Texte de trois lignes : trois bandes de texte blanc, centrées sur le
+    /// point, dans une même boîte ; seulement des retours à la ligne : un point.
+    #[test]
+    fn texte_sur_plusieurs_lignes() {
+        meteroscope_i18n::set_language("fr");
+        let img = RgbaImage::from_pixel(640, 480, Rgba([90, 90, 90, 255]));
+        let mut doc = Document::new();
+        doc.add(Shape::Text { p: Pt::new(320., 240.), text: "Fissure\n亀裂\nzone B".into() });
+        let out = render_annotated(&img, &doc);
+        // Rangées contenant du texte blanc autour du point.
+        let rows: Vec<u32> = (150..330u32)
+            .filter(|&y| (200..440u32).any(|x| out.get_pixel(x, y).0[..3].iter().all(|&c| c > 220)))
+            .collect();
+        // Bandes de rangées consécutives : une par ligne de texte.
+        let mut bands: Vec<(u32, u32)> = vec![];
+        for &y in &rows {
+            match bands.last_mut() {
+                Some(b) if y == b.1 + 1 => b.1 = y,
+                _ => bands.push((y, y)),
+            }
+        }
+        assert_eq!(bands.len(), 3, "{bands:?}");
+        // Interligne régulier, celui de l'écran.
+        let size = Metrics::new(640.0, 480.0).text;
+        let pitch = size * meteroscope_core::label::LINE_PITCH;
+        assert!(((bands[2].1 as f32 - bands[1].1 as f32) - pitch).abs() < 3.0, "{bands:?} {pitch}");
+        // Le bloc est centré verticalement sur le point (à l'arrondi des glyphes près).
+        let mid = (bands[0].0 + bands[2].1) as f32 / 2.0;
+        assert!((mid - 240.0).abs() < 6.0, "{mid}");
+        // Les lignes sont centrées : la plus courte (亀裂) commence plus à droite.
+        let first_x = |(y0, y1): (u32, u32)| {
+            (200..440u32).find(|&x| (y0..=y1).any(|y| out.get_pixel(x, y).0[..3].iter().all(|&c| c > 220))).unwrap()
+        };
+        if fonts::index_for('亀') != 0 {
+            assert!(first_x(bands[1]) > first_x(bands[0]) + 4, "{bands:?} {} {}", first_x(bands[0]), first_x(bands[1]));
+        }
+        // Un texte fait de retours à la ligne est dessiné comme un texte vide.
+        let only = |text: &str| {
+            let mut d = Document::new();
+            d.add(Shape::Text { p: Pt::new(100., 100.), text: text.into() });
+            render_annotated(&img, &d)
+        };
+        assert!(only("\n \n") == only("") && only("") != img);
+    }
+
     #[test]
     fn nouvelles_formes_dessinees() {
         meteroscope_i18n::set_language("fr");
