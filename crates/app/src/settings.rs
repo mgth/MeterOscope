@@ -2,7 +2,8 @@
 //! `settings.json` du dossier de configuration : fichiers récents, dernier
 //! dossier, unité d'échelle, décimales, épaisseur des traits, langue, filtre
 //! de redressement, préréglages d'échelle, outils des groupes de la palette,
-//! réticule, caméra, réglages par défaut du profil d'intensité.
+//! réticule, caméra, réglages de chaque caméra (exposition, gain…),
+//! réglages par défaut du profil d'intensité.
 //!
 //! Lecture tolérante (fichier absent ou abîmé : valeurs par défaut, champ par
 //! champ). Seul ce module lit et écrit le dossier de configuration (la
@@ -60,6 +61,10 @@ pub struct Settings {
     reticle: Option<String>,
     /// Dernière caméra qui a servi à capturer.
     pub camera: Option<String>,
+    /// Réglages de chaque caméra (identifiant stable de la caméra →
+    /// identifiant du réglage → valeur) : seulement ceux que l'utilisateur a changés, réappliqués à
+    /// l'ouverture du flux.
+    camera_controls: Option<BTreeMap<String, BTreeMap<String, i64>>>,
     /// Réglages donnés aux nouveaux profils d'intensité : les derniers choisis.
     pub profile: Option<ProfileParams>,
     /// Fichier où ces réglages s'enregistrent (`None` : nulle part).
@@ -128,6 +133,18 @@ fn tool_groups(v: &Value) -> BTreeMap<String, Tool> {
     map.iter().filter_map(|(id, t)| Some((id.clone(), serde_json::from_value(t.clone()).ok()?))).collect()
 }
 
+/// Réglages des caméras : une entrée illisible est ignorée sans perdre les autres.
+fn camera_controls(v: &Value) -> BTreeMap<String, BTreeMap<String, i64>> {
+    let Some(cams) = v.as_object() else { return BTreeMap::new() };
+    cams.iter()
+        .filter_map(|(cam, ctrls)| {
+            let ctrls: BTreeMap<String, i64> =
+                ctrls.as_object()?.iter().filter_map(|(id, v)| Some((id.clone(), v.as_i64()?))).collect();
+            (!ctrls.is_empty()).then(|| (cam.clone(), ctrls))
+        })
+        .collect()
+}
+
 /// Lit un champ, ou `None` s'il manque ou n'a pas le bon type.
 fn field<T: serde::de::DeserializeOwned>(obj: &Value, key: &str) -> Option<T> {
     serde_json::from_value(obj.get(key)?.clone()).ok()
@@ -152,6 +169,7 @@ impl Settings {
         s.tool_groups = obj.get("tool_groups").filter(|v| v.is_object()).map(tool_groups);
         s.reticle = field::<String>(&obj, "reticle").filter(|t| Reticle::from_id(t).is_some());
         s.camera = field::<String>(&obj, "camera").map(|c| c.trim().to_owned()).filter(|c| !c.is_empty());
+        s.camera_controls = obj.get("camera_controls").map(camera_controls).filter(|m| !m.is_empty());
         s.profile = field::<ProfileParams>(&obj, "profile").map(|p| ProfileParams { pick: None, ..p });
         s
     }
@@ -205,6 +223,46 @@ impl Settings {
     /// Retient la caméra qui vient de servir à capturer.
     pub fn set_camera(&mut self, name: &str) {
         self.set(|s| &mut s.camera, Some(name.to_owned()));
+    }
+
+    /// Réglages retenus pour la caméra d'identifiant stable `uid` (réglage
+    /// → valeur). Des réglages rangés sous son nom `name` (versions de
+    /// développement d'avant l'identifiant stable) sont repris sous `uid`.
+    pub fn camera_controls(&mut self, uid: &str, name: &str) -> Vec<(String, i64)> {
+        if let Some(map) = &mut self.camera_controls
+            && uid != name
+            && !map.contains_key(uid)
+            && let Some(old) = map.remove(name)
+        {
+            map.insert(uid.to_owned(), old);
+            self.save();
+        }
+        let saved = self.camera_controls.as_ref().and_then(|m| m.get(uid));
+        saved.into_iter().flatten().map(|(id, v)| (id.clone(), *v)).collect()
+    }
+
+    /// Retient un réglage de caméra. `commit` : faux pendant le glissement
+    /// d'un curseur ; le fichier n'est écrit qu'une fois le geste terminé.
+    pub fn set_camera_control(&mut self, camera: &str, id: &str, value: i64, commit: bool) {
+        let map = self.camera_controls.get_or_insert_default().entry(camera.to_owned()).or_default();
+        if map.insert(id.to_owned(), value) != Some(value) {
+            self.pending = true;
+        }
+        if commit && std::mem::take(&mut self.pending) {
+            self.save();
+        }
+    }
+
+    /// Oublie les réglages de la caméra (retour aux valeurs par défaut).
+    pub fn clear_camera_controls(&mut self, camera: &str) {
+        let Some(map) = &mut self.camera_controls else { return };
+        if map.remove(camera).is_some() {
+            if map.is_empty() {
+                self.camera_controls = None;
+            }
+            self.pending = false;
+            self.save();
+        }
     }
 
     /// Langue imposée (`None` : celle du système).
@@ -659,6 +717,39 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         s.set_profile(&ProfileParams { band: 6.0, ..Default::default() }, true);
         assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Réglages de caméra : retenus par caméra (identifiant stable : deux
+    /// caméras du même nom ne se mélangent pas), écrits au relâchement du
+    /// curseur, oubliés par « valeurs par défaut », lus avec tolérance ; ceux
+    /// rangés sous le nom de la caméra sont repris sous son identifiant.
+    #[test]
+    fn reglages_par_camera() {
+        let dir = scratch("settings-camera");
+        let file = dir.join("settings.json");
+        let mut s = Settings::load_from(&file);
+        let (a, b) = ("usb-046d:0892-AAAA-0-0", "usb-046d:0892-BBBB-0-0");
+        s.set_camera_control(a, "exposure_auto", 0, true);
+        for v in [100, 150, 200] {
+            s.set_camera_control(a, "exposure", v, false);
+        }
+        let saved = |uid: &str| Settings::load_from(&file).camera_controls(uid, "C920");
+        assert_eq!(saved(a), [("exposure_auto".to_owned(), 0)], "rien d'écrit pendant le geste");
+        s.set_camera_control(a, "exposure", 200, true);
+        s.set_camera_control(b, "gain", 3, true);
+        assert_eq!(saved(a), [("exposure".to_owned(), 200), ("exposure_auto".to_owned(), 0)]);
+        assert_eq!(saved(b), [("gain".to_owned(), 3)], "même modèle, autre caméra");
+        assert!(saved("autre").is_empty());
+        s.clear_camera_controls(a);
+        assert!(saved(a).is_empty());
+        s.clear_camera_controls(b);
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("\"gain\""));
+        let mut t = Settings::parse(r#"{"camera_controls": {"a": {"gain": 2, "x": "?"}, "b": 3, "c": {}, "C920": {"focus": 40}}}"#);
+        assert_eq!((t.camera_controls("a", "a"), t.camera_controls("b", "b")), (vec![("gain".to_owned(), 2)], vec![]));
+        // Entrée rangée sous le nom : reprise une fois sous l'identifiant.
+        assert_eq!(t.camera_controls(a, "C920"), [("focus".to_owned(), 40)]);
+        assert!(t.camera_controls(b, "C920").is_empty());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

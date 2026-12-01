@@ -22,3 +22,9 @@ nokhwa = { version = "0.10.11", default-features = false, features = ["input-nat
 
 [dev-dependencies]
 image.workspace = true
+
+# Windows : plages de réglages que nokhwa ne transmet pas (voir
+# `windows_ranges.rs`). Même version et fonctions que celles déjà tirées par
+# nokhwa-bindings-windows.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_Media_DirectShow", "Win32_System_Com", "Win32_Foundation"] }

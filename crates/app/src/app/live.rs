@@ -108,6 +108,8 @@ impl MeterOscopeApp {
         if let Some(r) = self.camera.poll(&ctx) {
             self.follow_resolution(r.size, r.device);
         }
+        // Réglages de la caméra : à droite de la vue, hors du document (pas de Ctrl+Z).
+        self.camera.settings_panel(ui, &mut self.settings);
 
         let rect = ui.available_rect_before_wrap();
         self.refuse_still_tools();

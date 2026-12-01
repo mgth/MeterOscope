@@ -2257,6 +2257,7 @@ dependencies = [
  "nokhwa",
  "thiserror 2.0.21",
  "v4l",
+ "windows",
  "zune-jpeg",
 ]
 
