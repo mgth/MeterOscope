@@ -23,7 +23,9 @@
 - Redresser (H) : un segment tracé devient horizontal ou vertical ; quatre filtres de
   reconstruction au choix (menu Image).
 - Correction de perspective (Q) : on clique les quatre coins d'un objet rectangulaire photographié
-  de biais, la photo est reprojetée et les mesures deviennent justes dans son plan.
+  de biais, la photo est reprojetée et les mesures deviennent justes dans son plan. Tant que la
+  correction n'est pas validée, les coins se retouchent en les faisant glisser (avec la loupe et
+  l'aimantation), la fenêtre des dimensions restant ouverte dans un coin.
 - Recadrer (K, menu Image) : un rectangle tracé sur l'image, ou le rectangle sélectionné, devient
   l'image de travail. Mesures, échelle (inchangée en unités par pixel), redressement, perspective et
   barre d'échelle suivent ; une mesure qui sort du cadre est gardée. Un cadre tracé sur une photo

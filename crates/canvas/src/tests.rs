@@ -492,6 +492,31 @@ fn perspective_quatre_coins() {
 }
 
 #[test]
+fn perspective_coins_retouches_avant_validation() {
+    meteroscope_i18n::set_language("fr");
+    let mut h = harness();
+    h.state_mut().canvas.set_tool(Tool::Perspective);
+    let corners = [Pt::new(30.0, 20.0), Pt::new(160.0, 30.0), Pt::new(150.0, 80.0), Pt::new(20.0, 70.0)];
+    for c in corners {
+        click(&mut h, c.x, c.y);
+    }
+    let q = h.state().canvas.perspective_quad().expect("quadrilatère en attente");
+    assert!(q.iter().zip(&corners).all(|(a, b)| near(*a, *b)), "{q:?}");
+    // Le troisième coin, glissé ailleurs : le quadrilatère suit, sans nouveau tracé.
+    let (from, to) = (scr(&h, 150.0, 80.0), scr(&h, 140.0, 95.0));
+    drag(&mut h, from, to, PointerButton::Primary);
+    let q = h.state().canvas.perspective_quad().expect("quadrilatère toujours en attente");
+    assert!(near(q[2], Pt::new(140.0, 95.0)), "{q:?}");
+    assert!(near(q[0], corners[0]) && near(q[1], corners[1]) && near(q[3], corners[3]));
+    assert!(!h.state().canvas.is_drawing());
+    assert!(h.state().doc.measurements.is_empty() && !h.state().doc.can_undo(), "la vue ne modifie pas le document");
+    // Un clic loin des coins ne recommence pas le tracé.
+    click(&mut h, 90.0, 50.0);
+    assert!(!h.state().canvas.is_drawing());
+    assert!(h.state().canvas.perspective_quad().is_some_and(|q| near(q[2], Pt::new(140.0, 95.0))));
+}
+
+#[test]
 fn points_d_accroche() {
     use crate::snap::{Snap, SnapKind, find_snap, snap_or};
     meteroscope_i18n::set_language("fr");
