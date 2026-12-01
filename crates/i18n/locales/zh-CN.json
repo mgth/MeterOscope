@@ -1,5 +1,7 @@
 {
   "about.license": "许可证：{license}",
+  "about.kofi": "在 Ko-fi 上支持",
+  "about.support": "如果 MeterOscope 对您有帮助，欢迎支持它的开发：",
   "about.menu": "关于 MeterOscope",
   "about.title": "关于",
   "about.version": "版本 {version}",

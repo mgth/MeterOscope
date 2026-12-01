@@ -25,6 +25,21 @@ const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// Version et licence, telles que déclarées par le paquet.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const LICENSE: &str = env!("CARGO_PKG_LICENSE");
+/// Page de soutien au projet (la même que pour LittleBigMouse).
+const KOFI: &str = "https://ko-fi.com/mgth";
+/// Rouge des boutons Ko-fi.
+const KOFI_COLOR: egui::Color32 = egui::Color32::from_rgb(0xFF, 0x5E, 0x5B);
+
+/// Bouton de soutien Ko-fi, aux couleurs de Ko-fi pour qu'on le remarque.
+/// `text` : libellé (court dans la barre d'outils, complet ailleurs) ;
+/// l'infobulle invite à soutenir le projet.
+pub fn kofi_button(ui: &mut Ui, text: &str, size: f32) {
+    let label = RichText::new(format!("☕  {text}")).size(size).strong().color(egui::Color32::WHITE);
+    let r = ui.add(egui::Button::new(label).fill(KOFI_COLOR).corner_radius(6.0)).on_hover_text(tr!("about.support"));
+    if r.clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(KOFI));
+    }
+}
 
 #[derive(Default)]
 pub struct Help {
@@ -148,6 +163,10 @@ impl Help {
                 ui.add_space(8.0);
                 ui.label(tr!("about.license", license = LICENSE));
                 ui.hyperlink_to(REPOSITORY, REPOSITORY);
+                ui.add_space(8.0);
+                ui.label(tr!("about.support"));
+                ui.add_space(4.0);
+                kofi_button(ui, tr!("about.kofi"), 15.0);
                 ui.add_space(6.0);
             });
         });
@@ -194,5 +213,6 @@ mod tests {
         assert_eq!(VERSION, env!("CARGO_PKG_VERSION"));
         assert!(!VERSION.is_empty() && LICENSE == "GPL-3.0-or-later");
         assert!(REPOSITORY.starts_with("https://") && REPOSITORY.ends_with("MeterOscope"));
+        assert!(KOFI.starts_with("https://ko-fi.com/"));
     }
 }

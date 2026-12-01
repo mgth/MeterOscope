@@ -1,5 +1,7 @@
 {
   "about.license": "Licencja: {license}",
+  "about.kofi": "Wesprzyj na Ko-fi",
+  "about.support": "Jeśli MeterOscope jest dla Ciebie przydatny, możesz wesprzeć jego rozwój:",
   "about.menu": "O programie MeterOscope",
   "about.title": "O programie",
   "about.version": "Wersja {version}",

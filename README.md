@@ -90,6 +90,12 @@ iscc /DAppVersion=1.2.0 installer\meteroscope.iss
 
 L'icône se régénère depuis ses sources SVG avec `assets/icon/generate.sh`.
 
+## Soutenir le projet
+
+Si MeterOscope vous est utile, vous pouvez soutenir son développement :
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/mgth)
+
 ## Licence
 
 GPL-3.0-or-later — voir [LICENSE](LICENSE). Historique des versions : [CHANGELOG.md](CHANGELOG.md).
