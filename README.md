@@ -46,6 +46,9 @@ JSON, l'anglais sert de référence).
 | Page préc. / Page suiv. | Image précédente / suivante de la série |
 | Échap | Annuler le tracé, revenir à la sélection |
 | Suppr | Supprimer les mesures sélectionnées |
+| Ctrl+A | Sélectionner toutes les mesures (liste) |
+| Ctrl+D | Dupliquer les mesures sélectionnées (copie décalée, même couleur et groupe) |
+| Flèches / Maj+flèches | Déplacer la sélection d'un / dix pixels image ; seulement la poignée cliquée en dernier s'il y en a une |
 | Entrée, double-clic | Terminer un chemin ou une surface |
 | Maj / Alt (pendant le tracé) | Contraindre / sans aimantation |
 | S, E, H, Q | Sélection, échelle, redresser, perspective |

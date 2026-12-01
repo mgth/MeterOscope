@@ -35,6 +35,10 @@
 - Groupes de mesures, liste et statistiques par groupe ; sélection multiple dans la liste
   (Ctrl+clic, Maj+clic) pour changer groupe, couleur ou visibilité, ou supprimer en une fois.
 - Préréglages d'échelle nommés, et option « garder l'échelle pour l'image suivante ».
+- Dupliquer (Ctrl+D, clic droit sur une ligne, bouton de la sélection multiple), tout sélectionner
+  (Ctrl+A), déplacer au clavier (flèches : un pixel, Maj : dix ; seulement la poignée cliquée en
+  dernier s'il y en a une) ; chaque geste s'annule en un pas.
+- Couleur libre à côté de la palette, pour une mesure ou toute la sélection.
 
 **Caméra**
 - Toutes les mesures fonctionnent sur le flux en direct ; pause, réticule gradué, capture qui garde
