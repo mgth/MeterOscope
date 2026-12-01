@@ -15,7 +15,13 @@
 //! comme le rapport d'une image, puis une synthèse de toute la série. Il se
 //! construit image par image : chaque image annotée est compressée dès
 //! qu'elle est placée et ses pixels libérés, de sorte qu'une série de
-//! grandes photos ne tient jamais en mémoire toute décodée.
+//! grandes photos ne tient jamais en mémoire toute décodée. Ses images sont
+//! en JPEG (qualité [`SERIES_JPEG_QUALITY`], [`SERIES_IMAGE_PX`] pixels au
+//! plus, ≈ 250 dpi sur la largeur de la page) : krilla les intègre telles
+//! quelles, et chacune pèse quelques centaines de kilo-octets au lieu de
+//! quelques méga-octets compressée sans perte. Limite : krilla n'écrit pas en
+//! flux ; les images compressées restent en mémoire jusqu'à la fin, puis le
+//! PDF entier (de l'ordre de 100 Mo pour 200 photos), avant d'être écrit.
 
 use crate::fonts;
 use crate::render::text_width;
@@ -42,6 +48,10 @@ const BODY: f32 = 9.0;
 const ROW_H: f32 = 13.0;
 /// Grand côté maximal de l'image intégrée (≈ 300 dpi sur la largeur de la page).
 const MAX_IMAGE_PX: u32 = 2400;
+/// Grand côté maximal des images du rapport de série.
+const SERIES_IMAGE_PX: u32 = 2000;
+/// Qualité JPEG des images du rapport de série.
+const SERIES_JPEG_QUALITY: u8 = 90;
 
 type Rgb = [u8; 3];
 const INK: Rgb = [20, 20, 20];
@@ -227,9 +237,9 @@ fn values_text(doc: &Document, m: &Measurement) -> String {
 }
 
 /// Image annotée du rapport : la même que l'export PNG (même redressement,
-/// mêmes traits, mêmes valeurs), réduite à [`MAX_IMAGE_PX`] de grand côté.
-fn annotated_image(image: &RgbaImage, doc: &Document, filter: RotationFilter) -> RgbaImage {
-    crate::render::render_view(image, doc, filter, MAX_IMAGE_PX)
+/// mêmes traits, mêmes valeurs), réduite à `max_side` pixels de grand côté.
+fn annotated_image(image: &RgbaImage, doc: &Document, filter: RotationFilter, max_side: u32) -> RgbaImage {
+    crate::render::render_view(image, doc, filter, max_side)
 }
 
 /// Lignes grises sous un titre (coupées à la largeur de la page).
@@ -259,7 +269,7 @@ fn scale_text(doc: &Document) -> String {
 
 /// Place l'image annotée, ajustée à la largeur et à ce qui reste de la page,
 /// et la compresse aussitôt pour le PDF (ses pixels ne sont plus gardés).
-fn place_image(l: &mut Layout, images: &mut Vec<PdfImage>, annotated: RgbaImage) {
+fn place_image(l: &mut Layout, images: &mut Vec<PdfImage>, annotated: RgbaImage, jpeg: bool) -> Result<()> {
     let content_w = PAGE_W - 2.0 * MARGIN;
     let (iw, ih) = (annotated.width() as f32, annotated.height() as f32);
     let max_h = BOTTOM - l.y;
@@ -270,8 +280,18 @@ fn place_image(l: &mut Layout, images: &mut Vec<PdfImage>, annotated: RgbaImage)
     l.ops().push(Op::Rect { x: x - 0.5, y: y - 0.5, w: w + 1.0, h: h + 1.0, color: RULE });
     l.ops().push(Op::Image { x, y, w, h, index: images.len() });
     let (pw, ph) = annotated.dimensions();
-    images.push(PdfImage::from_rgba8(annotated.into_raw(), pw, ph));
+    images.push(if jpeg {
+        // L'image annotée est opaque : JPEG sans canal alpha.
+        use image::ImageEncoder;
+        let rgb = image::DynamicImage::ImageRgba8(annotated).into_rgb8();
+        let mut data = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut data, SERIES_JPEG_QUALITY).write_image(rgb.as_raw(), pw, ph, image::ExtendedColorType::Rgb8)?;
+        PdfImage::from_jpeg(data.into(), true).map_err(|e| anyhow!("JPEG : {e}"))?
+    } else {
+        PdfImage::from_rgba8(annotated.into_raw(), pw, ph)
+    });
     l.y += h + 6.0;
+    Ok(())
 }
 
 /// Tableau des mesures d'une image (les annotations n'en sont pas).
@@ -352,7 +372,7 @@ pub fn pdf_report(image: &RgbaImage, doc: &Document, filter: RotationFilter, inf
     scale_lines(&mut l, doc);
     l.y += 8.0;
 
-    place_image(&mut l, &mut images, annotated_image(image, doc, filter));
+    place_image(&mut l, &mut images, annotated_image(image, doc, filter, MAX_IMAGE_PX), false)?;
     measurements_section(&mut l, doc);
     stats_section(&mut l, &[doc]);
     render(&l, &images, info)
@@ -365,7 +385,8 @@ pub struct SeriesReport {
     l: Layout,
     images: Vec<PdfImage>,
     info: ReportInfo,
-    pages: usize,
+    /// Nom de chaque image qui a sa page, dans l'ordre.
+    placed: Vec<String>,
 }
 
 impl SeriesReport {
@@ -376,18 +397,18 @@ impl SeriesReport {
         l.y += 30.0;
         meta_lines(&mut l, &format!("{} : {}   ·   {} : {count}", tr!("report.date"), info.date, tr!("table.image_count")));
         l.y += 4.0;
-        SeriesReport { l, images: vec![], info, pages: 0 }
+        SeriesReport { l, images: vec![], info, placed: vec![] }
     }
 
     /// Ajoute la page d'une image. `image` : l'image telle qu'affichée
     /// (perspective corrigée, réglages compris), non pivotée ; elle peut être
     /// libérée dès le retour.
-    pub fn add_image(&mut self, name: &str, image: &RgbaImage, doc: &Document, filter: RotationFilter) {
+    pub fn add_image(&mut self, name: &str, image: &RgbaImage, doc: &Document, filter: RotationFilter) -> Result<()> {
         let l = &mut self.l;
-        if self.pages > 0 {
+        if !self.placed.is_empty() {
             l.new_page();
         }
-        self.pages += 1;
+        self.placed.push(name.to_owned());
         for line in wrap(name, 15.0, PAGE_W - 2.0 * MARGIN) {
             l.text(MARGIN, l.y + 15.0, 15.0, line, INK);
             l.y += 20.0;
@@ -395,8 +416,25 @@ impl SeriesReport {
         meta_lines(l, &format!("{} × {} px", image.width(), image.height()));
         scale_lines(l, doc);
         l.y += 6.0;
-        place_image(l, &mut self.images, annotated_image(image, doc, filter));
+        place_image(l, &mut self.images, annotated_image(image, doc, filter, SERIES_IMAGE_PX), true)?;
         measurements_section(l, doc);
+        Ok(())
+    }
+
+    /// Images de `images` qui n'ont pas de page (introuvables, illisibles),
+    /// dans l'ordre de la série.
+    fn without_page(&self, images: &[(String, &Document)]) -> Vec<String> {
+        let mut placed = self.placed.clone();
+        images
+            .iter()
+            .filter_map(|(n, _)| match placed.iter().position(|p| p == n) {
+                Some(i) => {
+                    placed.remove(i);
+                    None
+                }
+                None => Some(n.clone()),
+            })
+            .collect()
     }
 
     /// Termine le rapport : synthèse de toute la série (`images` : nom et
@@ -409,13 +447,21 @@ impl SeriesReport {
     /// Pages de synthèse : nombre d'images, échelle(s), statistiques de
     /// toute la série (par groupe s'il y en a).
     fn summary(&mut self, images: &[(String, &Document)]) {
+        let missing = self.without_page(images);
         let l = &mut self.l;
-        if self.pages > 0 {
+        if !self.placed.is_empty() {
             l.new_page();
         }
         l.text(MARGIN, l.y + 15.0, 15.0, tr!("report.series_summary"), INK);
         l.y += 20.0;
         meta_lines(l, &format!("{} : {}", tr!("table.image_count"), images.len()));
+        if !missing.is_empty() {
+            // Leurs mesures comptent dans la synthèse, mais elles n'ont pas de page.
+            for line in wrap(&tr!("report.missing_pages", n = missing.len(), names = missing.join(", ")), 10.0, PAGE_W - 2.0 * MARGIN) {
+                l.text(MARGIN, l.y + 10.0, 10.0, line, INK);
+                l.y += 14.0;
+            }
+        }
         let docs: Vec<&Document> = images.iter().map(|(_, d)| *d).collect();
         if docs.windows(2).all(|w| w[0].calibration == w[1].calibration) {
             if let Some(d) = docs.first() {
@@ -580,7 +626,7 @@ mod tests {
         reference.calibration.set_from_reference(1.0, 1.0, "px");
         reference.scale_bar.visible = false;
         let f = RotationFilter::Bicubic;
-        assert!(annotated_image(&img, &doc, f) == annotated_image(&img, &reference, f), "valeurs recalculées sur l'image réduite");
+        assert!(annotated_image(&img, &doc, f, MAX_IMAGE_PX) == annotated_image(&img, &reference, f, MAX_IMAGE_PX), "valeurs recalculées sur l'image réduite");
     }
 
     /// Textes de chaque page.
@@ -615,7 +661,7 @@ mod tests {
             let info = ReportInfo { title: "Rapport de série".into(), image_name: String::new(), date: "2026-11-28".into() };
             let mut r = SeriesReport::new(info, 3);
             for ((name, (w, h)), doc) in names.iter().zip(sizes).zip(&docs) {
-                r.add_image(name, &RgbaImage::from_pixel(w, h, image::Rgba([90, 90, 90, 255])), doc, RotationFilter::Bicubic);
+                r.add_image(name, &RgbaImage::from_pixel(w, h, image::Rgba([90, 90, 90, 255])), doc, RotationFilter::Bicubic).unwrap();
             }
             // Une image par page, chacune à ses proportions, réduite au besoin.
             assert_eq!(r.images.len(), 3);
@@ -628,14 +674,14 @@ mod tests {
                     if let Op::Image { w, h, index, .. } = op {
                         let (pw, ph) = r.images[*index].size();
                         assert!((w / h - pw as f32 / ph as f32).abs() < 1e-3, "image {index} : proportions");
-                        assert!(pw.max(ph) <= MAX_IMAGE_PX);
+                        assert!(pw.max(ph) <= SERIES_IMAGE_PX);
                         image_pages.push((*index, no));
                     }
                 }
             }
             assert_eq!(image_pages.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [0, 1, 2]);
             assert!(image_pages.windows(2).all(|w| w[0].1 < w[1].1), "une page par image : {image_pages:?}");
-            assert_eq!(r.images[2].size().0, MAX_IMAGE_PX, "réduite : {:?}", r.images[2].size());
+            assert_eq!(r.images[2].size().0, SERIES_IMAGE_PX, "réduite : {:?}", r.images[2].size());
             assert!(texts[0].contains(&"Rapport de série".to_owned()));
             for ((k, page), name) in image_pages.iter().zip(names) {
                 let t = &texts[*page];
@@ -674,8 +720,10 @@ mod tests {
                 // Six longueurs sur les trois images, dans une seule ligne.
                 assert!(summary.windows(4).any(|w| w == ["Longueur", "Longueur", "mm", "6"]), "{summary:?}");
             }
-            let pdf = r.finish(&tables).unwrap();
+            // La synthèse est déjà mise en page : on écrit ces pages-là.
+            let pdf = render(&r.l, &r.images, &r.info).unwrap();
             assert!(pdf.starts_with(b"%PDF-1.") && pdf.windows(5).rev().take(64).any(|w| w == b"%%EOF"));
+            assert_eq!(pdf_pages(&pdf), r.l.pages.len(), "toutes les pages mises en page sont écrites");
         }
     }
 
@@ -694,5 +742,30 @@ mod tests {
         assert_eq!(t[i + 1], "1 px = 0,1 mm");
         assert!(t.iter().any(|s| s.starts_with("non étalonnée")), "{t:?}");
         assert!(t.contains(&"Elles apparaîtront ici dès la première mesure.".to_owned()));
+    }
+
+    /// Nombre de pages d'un PDF de krilla (dictionnaires de page non compressés).
+    pub(crate) fn pdf_pages(pdf: &[u8]) -> usize {
+        pdf.windows(11).filter(|w| w.starts_with(b"/Type/Page") && w[10] != b's').count()
+    }
+
+    /// Images sans page (introuvables, illisibles) : nommées dans la
+    /// synthèse, même quand deux images portent le même nom.
+    #[test]
+    fn images_sans_page_dans_la_synthese() {
+        meteroscope_i18n::set_language("fr");
+        let d = Document::new();
+        let info = ReportInfo { title: "t".into(), image_name: String::new(), date: "d".into() };
+        let mut r = SeriesReport::new(info, 3);
+        r.add_image("x.jpg", &RgbaImage::from_pixel(40, 30, image::Rgba([9, 9, 9, 255])), &d, RotationFilter::Bicubic).unwrap();
+        let images = [("x.jpg".to_owned(), &d), ("x.jpg".to_owned(), &d), ("y.jpg".to_owned(), &d)];
+        assert_eq!(r.without_page(&images), ["x.jpg", "y.jpg"]);
+        r.summary(&images);
+        let t = page_texts(&r.l).concat();
+        assert!(t.iter().any(|s| s.contains("2") && s.contains("x.jpg, y.jpg")), "{t:?}");
+        // Toutes les images ont leur page : rien n'est signalé.
+        let mut r = SeriesReport::new(ReportInfo { title: "t".into(), image_name: String::new(), date: "d".into() }, 1);
+        r.add_image("x.jpg", &RgbaImage::from_pixel(40, 30, image::Rgba([9, 9, 9, 255])), &d, RotationFilter::Bicubic).unwrap();
+        assert!(r.without_page(&images[..1]).is_empty());
     }
 }

@@ -26,7 +26,7 @@ use meteroscope_io as io;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// Hauteur des vignettes de la bande.
 const THUMB_H: f32 = 64.0;
@@ -98,6 +98,37 @@ struct ExportJob {
     done: usize,
     failed: usize,
     error: Option<String>,
+    /// Images introuvables, laissées de côté avant l'export.
+    skipped: Vec<String>,
+}
+
+impl ExportJob {
+    /// Message final : `Ok` si tout est exporté, sinon `Err` (affiché en
+    /// erreur). `written` : erreur d'écriture du rapport, ou fil interrompu.
+    fn outcome(self, written: Option<String>) -> Result<String, String> {
+        if let Some(e) = written {
+            return Err(e);
+        }
+        let missing = self.failed + self.skipped.len();
+        if missing == 0 {
+            return Ok(match self.kind {
+                SeriesOutput::Png => tr!("msg.series_exported", n = self.total, dir = self.dest),
+                SeriesOutput::Svg => tr!("msg.series_svg_exported", n = self.total, dir = self.dest),
+                SeriesOutput::Pdf => format!("{} — {}", tr!("msg.pdf_exported"), self.dest),
+            });
+        }
+        let mut detail = vec![];
+        if !self.skipped.is_empty() {
+            detail.push(tr!("msg.series_missing", names = self.skipped.join(", ")));
+        }
+        detail.extend(self.error);
+        let detail = detail.join(" ");
+        Err(match self.kind {
+            // Le rapport est écrit quand même, sans leurs pages : on dit où.
+            SeriesOutput::Pdf => tr!("msg.series_report_partial", file = self.dest, n = missing, detail = detail),
+            _ => tr!("msg.series_export_failed", n = missing, detail = detail),
+        })
+    }
 }
 
 /// Tout ce qu'il faut à un export de série, hors du fil d'interface.
@@ -138,10 +169,7 @@ fn run_series_export(plan: Plan, mut send: impl FnMut(Progress) -> bool) {
             let base = if brightness != 0.0 || contrast != 0.0 { io::adjust(&img, brightness, contrast) } else { img };
             // Comme l'export d'une image : redressement compris.
             match (kind, &mut report) {
-                (SeriesOutput::Pdf, Some(report)) => {
-                    report.add_image(&item.name, &base, &item.doc, filter);
-                    Ok(())
-                }
+                (SeriesOutput::Pdf, Some(report)) => report.add_image(&item.name, &base, &item.doc, filter),
                 (SeriesOutput::Svg, _) => io::export_svg(&base, &item.doc, &io::SvgBackground::Embedded, &item.out),
                 _ => io::save_image(&io::render_view(&base, &item.doc, filter), &item.out),
             }
@@ -753,6 +781,40 @@ impl MeterOscopeApp {
         if self.series.export.is_some() {
             return;
         }
+        self.sync_orientation();
+        self.series_sync();
+        // D'où relire chaque image ; les introuvables sont nommées dans le
+        // message final (et dans le rapport, qui compte leurs mesures).
+        let active = self.series.model.active();
+        let shown = names(&self.series.model);
+        let mut sources = vec![];
+        let mut skipped = vec![];
+        for (i, (e, doc)) in self.series.model.docs(self.image_doc()).enumerate() {
+            let x = self.series.extras.get(&e.id());
+            // L'image affichée : son orientation est celle de l'application.
+            let transforms = if i == active {
+                io::orientation_transforms(self.file_orientation.to(self.applied))
+            } else {
+                x.map(|x| x.transforms.clone()).unwrap_or_default()
+            };
+            let unfaithful = i == active && self.image_path.is_none();
+            let source = match (&e.path, x.and_then(|x| x.pixels.as_deref())) {
+                _ if x.is_some_and(|x| x.missing) => None,
+                _ if unfaithful => self.image.as_deref().cloned().map(Source::Pixels),
+                (_, Some(px)) => Some(Source::Pixels(px.clone())),
+                (Some(p), None) => Some(Source::File(p.clone(), transforms)),
+                (None, None) => None,
+            };
+            match source {
+                Some(source) => sources.push((i, e.path.clone(), source, doc.clone())),
+                None => skipped.push(shown[i].clone()),
+            }
+        }
+        // Rien d'exportable : on le dit avant de demander où écrire.
+        if sources.is_empty() {
+            self.error(tr!("msg.series_nothing"));
+            return;
+        }
         // Destination : un dossier pour les images, un fichier pour le rapport.
         let (dir, pdf) = match kind {
             SeriesOutput::Pdf => {
@@ -768,44 +830,19 @@ impl MeterOscopeApp {
                 (dir, None)
             }
         };
-        self.sync_orientation();
-        self.series_sync();
         let suffix = tr!("file.measurements_suffix");
         let ext = if kind == SeriesOutput::Svg { "svg" } else { "png" };
-        let active = self.series.model.active();
-        let shown = names(&self.series.model);
         let mut used = HashSet::new();
         let mut items = vec![];
-        for (i, (e, doc)) in self.series.model.docs(self.image_doc()).enumerate() {
-            let x = self.series.extras.get(&e.id());
-            if x.is_some_and(|x| x.missing) {
-                continue;
-            }
-            // L'image affichée : son orientation est celle de l'application.
-            let transforms = if i == active {
-                io::orientation_transforms(self.file_orientation.to(self.applied))
-            } else {
-                x.map(|x| x.transforms.clone()).unwrap_or_default()
-            };
-            let unfaithful = i == active && self.image_path.is_none();
-            let source = match (&e.path, x.and_then(|x| x.pixels.as_deref())) {
-                _ if unfaithful => self.image.as_deref().cloned().map(Source::Pixels),
-                (_, Some(px)) => Some(Source::Pixels(px.clone())),
-                (Some(p), None) => Some(Source::File(p.clone(), transforms)),
-                (None, None) => None,
-            };
-            let Some(source) = source else { continue };
-            let stem = e.path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| format!("capture-{:02}", i + 1), |s| s.to_string_lossy().into_owned());
+        for (i, path, source, doc) in sources {
+            let stem = path.as_ref().and_then(|p| p.file_stem()).map_or_else(|| format!("capture-{:02}", i + 1), |s| s.to_string_lossy().into_owned());
             // Jamais sur un fichier déjà présent : ce pourrait être une photo
             // d'origine, sous ce nom, par un lien symbolique ou un lien physique.
             let file = free_name(&stem, &format!("{suffix}.{ext}"), |name| !used.contains(name) && !dir.join(name).exists());
             used.insert(file.clone());
-            items.push(Item { source, doc: doc.clone(), name: shown[i].clone(), out: dir.join(file) });
+            items.push(Item { source, doc, name: shown[i].clone(), out: dir.join(file) });
         }
         let total = items.len();
-        if total == 0 {
-            return;
-        }
         // Synthèse du rapport : toute la série, images introuvables comprises.
         let tables: Vec<(String, Document)> = self.series_tables().into_iter().map(|(n, d)| (n, d.clone())).collect();
         let info = io::ReportInfo { title: tr!("report.series_title").to_owned(), image_name: String::new(), date: io::today() };
@@ -821,7 +858,7 @@ impl MeterOscopeApp {
         });
         if spawned.is_ok() {
             let dest = pdf.as_deref().unwrap_or(&dir).to_string_lossy().into_owned();
-            self.series.export = Some(ExportJob { rx, kind, dest, total, done: 0, failed: 0, error: None });
+            self.series.export = Some(ExportJob { rx, kind, dest, total, done: 0, failed: 0, error: None, skipped });
             self.info(progress_text(kind, 0, total));
         }
     }
@@ -830,9 +867,9 @@ impl MeterOscopeApp {
         let Some(job) = &mut self.series.export else { return };
         let mut finished = None;
         let mut moved = false;
-        while let Ok(p) = job.rx.try_recv() {
-            match p {
-                Progress::Image(e) => {
+        loop {
+            match job.rx.try_recv() {
+                Ok(Progress::Image(e)) => {
                     job.done += 1;
                     moved = true;
                     if e.is_some() {
@@ -840,7 +877,17 @@ impl MeterOscopeApp {
                         job.error = e;
                     }
                 }
-                Progress::Done(e) => finished = Some(e),
+                Ok(Progress::Done(e)) => {
+                    finished = Some(e);
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                // Le fil s'est arrêté sans dire « fini » (panique) : fin en
+                // erreur, sinon les entrées d'export resteraient grisées.
+                Err(TryRecvError::Disconnected) => {
+                    finished = Some(Some(tr!("msg.series_export_aborted").to_owned()));
+                    break;
+                }
             }
         }
         let Some(written) = finished else {
@@ -851,16 +898,9 @@ impl MeterOscopeApp {
             return;
         };
         let job = self.series.export.take().unwrap();
-        if let Some(e) = written {
-            self.error(e);
-        } else if job.failed > 0 {
-            self.error(tr!("msg.series_export_failed", n = job.failed, detail = job.error.unwrap_or_default()));
-        } else {
-            self.info(match job.kind {
-                SeriesOutput::Png => tr!("msg.series_exported", n = job.total, dir = job.dest),
-                SeriesOutput::Svg => tr!("msg.series_svg_exported", n = job.total, dir = job.dest),
-                SeriesOutput::Pdf => format!("{} — {}", tr!("msg.pdf_exported"), job.dest),
-            });
+        match job.outcome(written) {
+            Ok(msg) => self.info(msg),
+            Err(msg) => self.error(msg),
         }
     }
 
@@ -1365,9 +1405,17 @@ mod tests {
                     SeriesOutput::Pdf => {}
                 }
             }
+            if kind == SeriesOutput::Png {
+                // Luminosité et contraste appliqués, comme à l'export d'une image.
+                let reference = io::render_view(&io::adjust(&io::load_image(&docs[0].1).unwrap(), 0.1, 0.2), &docs[0].2, io::RotationFilter::Bicubic);
+                assert!(io::load_image(&dir.join("a-mesures.png")).unwrap() == reference, "réglages non appliqués");
+            }
             if let Some(pdf) = pdf {
                 let bytes = std::fs::read(pdf).unwrap();
                 assert!(bytes.starts_with(b"%PDF-1.") && bytes.len() > 10_000, "{}", bytes.len());
+                // Trois pages d'image (l'introuvable n'en a pas) et la synthèse.
+                let pages = bytes.windows(11).filter(|w| w.starts_with(b"/Type/Page") && w[10] != b's').count();
+                assert_eq!(pages, 4, "pages du rapport");
             }
         }
         // L'application fermée en route : l'export s'arrête à la première nouvelle.
@@ -1389,5 +1437,49 @@ mod tests {
         assert_eq!(n, 1);
         assert!(dir.join("x0.png").exists() && !dir.join("x1.png").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn job(kind: SeriesOutput, failed: usize, skipped: &[&str]) -> ExportJob {
+        let (_tx, rx) = channel();
+        ExportJob { rx, kind, dest: "/d/serie.pdf".into(), total: 3, done: 3, failed, error: (failed > 0).then(|| "illisible".into()), skipped: skipped.iter().map(|s| s.to_string()).collect() }
+    }
+
+    /// Message final : où est le rapport, et combien d'images y manquent.
+    #[test]
+    fn message_final_d_export() {
+        meteroscope_i18n::set_language("fr");
+        assert_eq!(job(SeriesOutput::Pdf, 0, &[]).outcome(None), Ok("Rapport PDF exporté — /d/serie.pdf".into()));
+        let partial = job(SeriesOutput::Pdf, 1, &["b.jpg"]).outcome(None).unwrap_err();
+        assert!(partial.contains("/d/serie.pdf") && partial.contains(": 2.") && partial.contains("b.jpg") && partial.contains("illisible"), "{partial}");
+        let png = job(SeriesOutput::Png, 0, &["b.jpg", "c.jpg"]).outcome(None).unwrap_err();
+        assert!(png.contains("2") && png.contains("b.jpg, c.jpg"), "{png}");
+        assert_eq!(job(SeriesOutput::Pdf, 0, &[]).outcome(Some("disque plein".into())), Err("disque plein".into()));
+    }
+
+    /// Le fil d'export s'arrête sans dire « fini » (panique) : l'export se
+    /// termine en erreur et les entrées redeviennent utilisables.
+    #[test]
+    fn fil_d_export_interrompu() {
+        meteroscope_i18n::set_language("fr");
+        let mut app = MeterOscopeApp::blank();
+        let (tx, rx) = channel();
+        tx.send(Progress::Image(None)).unwrap();
+        drop(tx);
+        app.series.export = Some(ExportJob { rx, kind: SeriesOutput::Pdf, dest: String::new(), total: 3, done: 0, failed: 0, error: None, skipped: vec![] });
+        app.series_export_poll();
+        assert!(app.series.export.is_none());
+        let (msg, error, _) = app.toast.clone().unwrap();
+        assert!(error && msg.contains("interrompu"), "{msg}");
+    }
+
+    /// Aucune image disponible : un message, et aucun dialogue ouvert.
+    #[test]
+    fn rien_a_exporter() {
+        meteroscope_i18n::set_language("fr");
+        let mut app = MeterOscopeApp::blank();
+        app.series_export(&egui::Context::default(), SeriesOutput::Pdf);
+        assert!(app.series.export.is_none());
+        let (msg, error, _) = app.toast.clone().unwrap();
+        assert!(error && msg.starts_with("Rien à exporter"), "{msg}");
     }
 }
