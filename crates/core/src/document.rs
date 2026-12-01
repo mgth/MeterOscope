@@ -112,6 +112,11 @@ pub struct Document {
     /// Incrémenté à chaque modification enregistrée (pour « modifié non sauvegardé »).
     #[serde(skip)]
     revision: u64,
+    /// Nombre d'étapes d'annulation posées ([`Document::checkpoint`]) :
+    /// contrairement à la révision, une modification qui prolonge l'étape
+    /// en cours ([`Document::touch`]) ne le fait pas avancer.
+    #[serde(skip)]
+    steps: u64,
     #[serde(skip)]
     uid: DocUid,
 }
@@ -142,6 +147,7 @@ impl Document {
         }
         self.redo.clear();
         self.revision += 1;
+        self.steps += 1;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -152,6 +158,13 @@ impl Document {
     }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Nombre d'étapes d'annulation posées depuis la création du document
+    /// (ni annuler, ni rétablir, ni [`Document::touch`] ne le changent) :
+    /// ce que la série date, une marque par étape.
+    pub fn steps(&self) -> u64 {
+        self.steps
     }
 
     /// Signale une modification directe qui prolonge le dernier pas
@@ -203,7 +216,7 @@ impl Document {
     /// ouvert : une capture reprend les mesures du flux caméra, pas les
     /// étapes qui y ont mené (Ctrl+Z doit défaire la capture, pas le flux).
     pub fn detached(&self) -> Self {
-        Self { undo: vec![], redo: vec![], revision: 0, ..self.clone() }
+        Self { undo: vec![], redo: vec![], revision: 0, steps: 0, ..self.clone() }
     }
 
     /// L'image du document vient de changer de résolution d'un facteur `s`
@@ -215,6 +228,7 @@ impl Document {
     pub fn rescale_history(&mut self, s: f64, absorb: bool) {
         if absorb {
             self.undo.pop();
+            self.steps = self.steps.saturating_sub(1);
         }
         if !(s.is_finite() && s > 0.0) {
             return;
@@ -366,16 +380,28 @@ impl Document {
     /// Renvoie `false` (sans rien changer) si le cadre est inutilisable ou
     /// couvre toute l'image.
     pub fn crop_to(&mut self, a: Pt, b: Pt, angle: f64, img: (u32, u32)) -> bool {
+        self.crop_within(a, b, angle, img, None)
+    }
+
+    /// Comme [`Document::crop_to`], en refusant aussi un cadre qui, composé
+    /// avec le recadrage existant, ne conviendrait pas à l'image d'avant
+    /// recadrage de taille `base` ([`Crop::fits`]) : des recadrages inclinés
+    /// successifs ne peuvent pas faire grossir l'image sans fin.
+    pub fn crop_within(&mut self, a: Pt, b: Pt, angle: f64, img: (u32, u32), base: Option<(u32, u32)>) -> bool {
         let Some(c) = Crop::from_rect(a, b, angle, img) else { return false };
+        let total = match &self.crop {
+            Some(old) => old.then(&c),
+            None => c.clone(),
+        };
+        if base.is_some_and(|base| !total.fits(base)) {
+            return false;
+        }
         self.checkpoint();
         for m in &mut self.measurements {
             m.shape.map_similar(|p| c.map(p), -c.angle, 1.0);
         }
         self.rotation = round_rotation(self.rotation + c.angle);
-        self.crop = Some(match &self.crop {
-            Some(old) => old.then(&c),
-            None => c,
-        });
+        self.crop = Some(total);
         true
     }
 
@@ -829,6 +855,27 @@ mod tests {
         assert_eq!(d.rotation, 12.0);
         let Shape::Length { a, b } = d.get(id).unwrap().shape else { panic!() };
         assert!(a.dist(Pt::new(40., 40.)) < 1e-9 && b.dist(Pt::new(70., 40.)) < 1e-9);
+    }
+
+    /// Des cadres inclinés successifs ne font pas grossir l'image sans fin :
+    /// un cadre dont la composition dépasserait l'emprise permise par l'image
+    /// d'avant recadrage est refusé.
+    #[test]
+    fn recadrages_inclines_successifs_bornes() {
+        let base = (100, 100);
+        let mut d = Document::new();
+        // Image déjà recadrée à 45°, presque à la limite permise.
+        d.crop = Some(Crop { origin: Pt::new(50.0, -84.0), angle: 45.0, size: (190, 190) });
+        assert!(d.crop.as_ref().unwrap().fits(base));
+        // Nouveau cadre à 45° sur presque toute l'image recadrée : ~268 px de côté.
+        let corner = |x, y| crate::geometry::from_frame(Pt::new(x, y), 45.0);
+        let (a, b) = (corner(1.0, -133.0), corner(267.0, 133.0));
+        let mut e = d.clone();
+        assert!(!d.crop_within(a, b, 45.0, (190, 190), Some(base)));
+        assert_eq!(d.crop.as_ref().unwrap().size, (190, 190), "rien n'a changé");
+        // Sans borne connue (appel direct), il passerait.
+        assert!(e.crop_to(a, b, 45.0, (190, 190)));
+        assert!(!e.crop.as_ref().unwrap().fits(base));
     }
 
     /// Corriger la perspective d'une image recadrée : le recadrage (pris dans

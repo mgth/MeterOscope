@@ -65,9 +65,12 @@ impl Crop {
     /// Cadre de coins opposés `a`, `b` et de bords orientés à `angle` degrés
     /// (comme un rectangle de mesure), dans une image de taille `img`. Un
     /// cadre droit est arrondi aux pixels entiers et limité à l'image ; un
-    /// cadre incliné est gardé tel quel (ce qui dépasse de l'image est
-    /// transparent). `None` si le cadre fait moins d'un pixel de côté, ou
-    /// s'il couvre toute l'image (rien à recadrer).
+    /// cadre incliné est limité à l'emprise de l'image dans son repère (le
+    /// rectangle incliné qui l'enveloppe ; ses coins hors de l'image sont
+    /// transparents) : un cadre tracé loin au-delà de l'image, très dézoomé,
+    /// ne réclame jamais plus de pixels que l'image redressée. `None` si le
+    /// cadre fait moins d'un pixel de côté, ou s'il couvre toute l'image
+    /// (rien à recadrer).
     pub fn from_rect(a: Pt, b: Pt, angle: f64, img: (u32, u32)) -> Option<Self> {
         let angle = round_angle(angle);
         let (la, lb) = (to_frame(a, angle), to_frame(b, angle));
@@ -80,6 +83,16 @@ impl Crop {
             (x0, y0) = (x0.round().clamp(0.0, iw), y0.round().clamp(0.0, ih));
             (x1, y1) = (x1.round().clamp(0.0, iw), y1.round().clamp(0.0, ih));
             if x0 == 0.0 && y0 == 0.0 && x1 == iw && y1 == ih {
+                return None;
+            }
+        } else {
+            // Emprise de l'image dans le repère du cadre.
+            let corners = [Pt::new(0.0, 0.0), Pt::new(iw, 0.0), Pt::new(iw, ih), Pt::new(0.0, ih)].map(|p| to_frame(p, angle));
+            let (bx0, by0) = corners.iter().fold((f64::INFINITY, f64::INFINITY), |(x, y), p| (x.min(p.x), y.min(p.y)));
+            let (bx1, by1) = corners.iter().fold((f64::NEG_INFINITY, f64::NEG_INFINITY), |(x, y), p| (x.max(p.x), y.max(p.y)));
+            (x0, y0, x1, y1) = (x0.clamp(bx0, bx1), y0.clamp(by0, by1), x1.clamp(bx0, bx1), y1.clamp(by0, by1));
+            // Toute l'emprise : le cadre contient l'image entière.
+            if x0 - bx0 < 0.5 && y0 - by0 < 0.5 && bx1 - x1 < 0.5 && by1 - y1 < 0.5 {
                 return None;
             }
         }
@@ -101,6 +114,15 @@ impl Crop {
     /// Cadre utilisable (fini, non vide).
     pub fn is_valid(&self) -> bool {
         self.origin.x.is_finite() && self.origin.y.is_finite() && self.angle.is_finite() && self.size.0 > 0 && self.size.1 > 0
+    }
+
+    /// Le cadre est utilisable sur une image de taille `img` : valide, et pas
+    /// plus grand que l'emprise de l'image dans n'importe quel repère
+    /// (largeur + hauteur de côté). Un cadre démesuré (projet ou session
+    /// abîmés ou modifiés à la main) est refusé avant toute allocation.
+    pub fn fits(&self, img: (u32, u32)) -> bool {
+        let side = img.0 as u64 + img.1 as u64 + 2;
+        self.is_valid() && (self.size.0 as u64) <= side && (self.size.1 as u64) <= side
     }
 }
 
@@ -134,6 +156,25 @@ mod tests {
         for q in crate::geometry::rect_corners(Pt::new(30.0, 10.0), Pt::new(60.0, 70.0), -20.0).map(|p| c.map(p)) {
             assert!(q.x > -1e-6 && q.y > -1e-6 && q.x < c.size.0 as f64 + 1.0 && q.y < c.size.1 as f64 + 1.0, "{q:?}");
         }
+    }
+
+    /// Un cadre incliné tracé très au-delà de l'image (vue très dézoomée) est
+    /// ramené à l'emprise de l'image ; s'il l'englobe, rien à recadrer.
+    #[test]
+    fn cadre_incline_borne_a_l_image() {
+        let img = (4000, 3000);
+        // Cadre immense qui contient toute l'image : refusé.
+        assert!(Crop::from_rect(Pt::new(-70_000.0, -40_000.0), Pt::new(80_000.0, 40_000.0), -2.0, img).is_none());
+        // Cadre qui déborde de trois côtés : limité à l'emprise de l'image.
+        let c = Crop::from_rect(Pt::new(1000.0, -50_000.0), Pt::new(90_000.0, 90_000.0), -2.0, img).unwrap();
+        let (s, co) = 2f64.to_radians().sin_cos();
+        let (bw, bh) = (4000.0 * co + 3000.0 * s, 4000.0 * s + 3000.0 * co);
+        assert!((c.size.0 as f64) < bw && (c.size.1 as f64) <= bh.ceil() + 1.0, "{:?}", c.size);
+        assert!(c.fits(img));
+        // Un cadre démesuré venu d'un fichier ne convient pas.
+        let huge = Crop { origin: Pt::new(0.0, 0.0), angle: 2.0, size: (150_000, 80_000) };
+        assert!(!huge.fits(img));
+        assert!(!Crop { size: (0, 10), ..huge.clone() }.fits(img));
     }
 
     /// Deux recadrages successifs valent un seul cadre.

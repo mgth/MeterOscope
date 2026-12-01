@@ -12,6 +12,9 @@
 //!    extérieur suivi le long des bords de pixels puis simplifié
 //!    (Douglas-Peucker).
 //!
+//! Les pixels transparents (marges d'une image corrigée de la perspective ou
+//! recadrée de biais) ne sont pas mesurés : hors de l'histogramme, toujours fond.
+//!
 //! Travaille sur l'image de travail non réglée (orientée, corrigée de la
 //! perspective et recadrée, mais sans luminosité, contraste, niveaux de gris
 //! ni négatif, qui ne sont qu'un réglage d'affichage) :
@@ -74,6 +77,11 @@ pub struct Prepared {
     pub luma: Vec<u8>,
     /// Pixels dans la zone de détection (`None` : tous).
     zone: Option<Vec<bool>>,
+    /// Pixels opaques (`None` : tous). Un pixel transparent (marge d'une
+    /// image recadrée de biais ou corrigée de la perspective) n'est pas une
+    /// mesure de luminance : il n'entre pas dans l'histogramme et compte
+    /// toujours comme fond, sans pour autant être un bord.
+    opaque: Option<Vec<bool>>,
     /// Coin haut-gauche de la zone utile dans l'image d'origine.
     pub origin: (u32, u32),
     /// Côté d'un pixel préparé, en pixels de l'image d'origine (≥ 1).
@@ -166,6 +174,9 @@ fn par_rows<T: Send, F: Fn(usize, &mut [T]) + Sync>(out: &mut [T], w: usize, f: 
     });
 }
 
+/// Alpha en dessous duquel un pixel est transparent pour la détection.
+const OPAQUE: u8 = 128;
+
 /// Luminance BT.601 entière d'un pixel RGBA.
 fn luma(p: &[u8; 4]) -> u32 {
     (77 * p[0] as u32 + 150 * p[1] as u32 + 29 * p[2] as u32 + 128) >> 8
@@ -188,15 +199,51 @@ pub fn prepare(img: &RgbaImage, zone: Option<&[Pt]>, max_side: u32, smooth: bool
         for (ox, out) in row.iter_mut().enumerate() {
             let sx0 = x0 as usize + ox * k;
             let sx1 = (sx0 + k).min((x0 + zw) as usize);
-            let mut sum = 0u32;
+            // Moyenne des seuls pixels opaques du bloc.
+            let (mut sum, mut n) = (0u32, 0u32);
             for sy in sy0..sy1 {
                 let line = &raw[(sy * iw + sx0) * 4..(sy * iw + sx1) * 4];
-                sum += line.as_chunks::<4>().0.iter().map(luma).sum::<u32>();
+                for px in line.as_chunks::<4>().0.iter().filter(|p| p[3] >= OPAQUE) {
+                    sum += luma(px);
+                    n += 1;
+                }
             }
-            let n = ((sy1 - sy0) * (sx1 - sx0)) as u32;
             *out = ((sum + n / 2) / n.max(1)) as u8;
         }
     });
+    // Blocs majoritairement transparents : hors mesure, comptés comme fond.
+    let any_transparent = (y0..y0 + zh).any(|y| {
+        let row = &raw[(y as usize * iw + x0 as usize) * 4..(y as usize * iw + (x0 + zw) as usize) * 4];
+        row.as_chunks::<4>().0.iter().any(|p| p[3] < OPAQUE)
+    });
+    let opaque = any_transparent.then(|| {
+        let mut m = vec![false; w * h];
+        par_rows(&mut m, w, |oy, row| {
+            let sy0 = y0 as usize + oy * k;
+            let sy1 = (sy0 + k).min((y0 + zh) as usize);
+            for (ox, v) in row.iter_mut().enumerate() {
+                let sx0 = x0 as usize + ox * k;
+                let sx1 = (sx0 + k).min((x0 + zw) as usize);
+                let mut n = 0usize;
+                for sy in sy0..sy1 {
+                    n += raw[(sy * iw + sx0) * 4..(sy * iw + sx1) * 4].as_chunks::<4>().0.iter().filter(|p| p[3] >= OPAQUE).count();
+                }
+                *v = 2 * n >= (sy1 - sy0) * (sx1 - sx0);
+            }
+        });
+        m
+    });
+    // Les pixels transparents prennent la luminance moyenne de l'image, pour
+    // que le lissage ne fonce pas les bords qui les touchent.
+    if let Some(m) = &opaque {
+        let (sum, n) = lum.iter().zip(m).filter(|(_, o)| **o).fold((0u64, 0u64), |(s, n), (v, _)| (s + *v as u64, n + 1));
+        let mean = (sum / n.max(1)) as u8;
+        for (v, o) in lum.iter_mut().zip(m) {
+            if !o {
+                *v = mean;
+            }
+        }
+    }
     if smooth {
         lum = smooth3(&lum, w, h);
     }
@@ -211,7 +258,7 @@ pub fn prepare(img: &RgbaImage, zone: Option<&[Pt]>, max_side: u32, smooth: bool
         });
         m
     });
-    Prepared { width: w, height: h, luma: lum, zone, origin: (x0, y0), scale }
+    Prepared { width: w, height: h, luma: lum, zone, opaque, origin: (x0, y0), scale }
 }
 
 /// Lissage 3×3 binomial ([1 2 1] ⊗ [1 2 1] / 16), bords répétés.
@@ -269,11 +316,16 @@ impl Prepared {
         self.zone.as_ref().is_none_or(|z| z[i])
     }
 
-    /// Histogramme de luminance des pixels de la zone.
+    /// Le pixel `i` est-il opaque (mesurable) ?
+    fn is_opaque(&self, i: usize) -> bool {
+        self.opaque.as_ref().is_none_or(|m| m[i])
+    }
+
+    /// Histogramme de luminance des pixels opaques de la zone.
     pub fn histogram(&self) -> [u64; 256] {
         let mut h = [0u64; 256];
         for (i, &v) in self.luma.iter().enumerate() {
-            if self.in_zone(i) {
+            if self.in_zone(i) && self.is_opaque(i) {
                 h[v as usize] += 1;
             }
         }
@@ -285,12 +337,13 @@ impl Prepared {
         otsu(&self.histogram())
     }
 
-    /// Masque binaire des pixels « objet » (dans la zone et du bon côté du seuil).
+    /// Masque binaire des pixels « objet » (opaques, dans la zone et du bon
+    /// côté du seuil).
     pub fn binarize(&self, threshold: u8, bright: bool) -> Vec<bool> {
         self.luma
             .iter()
             .enumerate()
-            .map(|(i, &v)| self.in_zone(i) && ((v > threshold) == bright))
+            .map(|(i, &v)| self.in_zone(i) && self.is_opaque(i) && ((v > threshold) == bright))
             .collect()
     }
 }

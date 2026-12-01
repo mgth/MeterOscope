@@ -69,7 +69,10 @@ pub struct Entry {
     /// Horodatage de chaque étape annulable du document (même ordre que sa pile).
     undo_marks: Vec<u64>,
     redo_marks: Vec<u64>,
-    /// Révision du document déjà prise en compte par [`Series::observe`].
+    /// Étapes d'annulation du document ([`Document::steps`]) déjà datées par
+    /// [`Series::observe`]. Pas sa révision : une rafale (flèches, glisser
+    /// d'un curseur) avance la révision à chaque image d'interface sans
+    /// poser d'étape, et ne doit compter que pour une marque.
     seen: u64,
     /// Le document avait une correction de perspective à la dernière
     /// observation (pour repérer qu'elle vient d'être retirée).
@@ -79,7 +82,7 @@ pub struct Entry {
 impl Entry {
     /// Entrée telle que relue d'un projet.
     pub fn new(path: Option<PathBuf>, size: Option<(u32, u32)>, linked: bool, doc: Document) -> Self {
-        let (seen, corrected) = (doc.revision(), doc.perspective.is_some());
+        let (seen, corrected) = (doc.steps(), doc.perspective.is_some());
         Self { id: 0, path, size, linked, doc, undo_marks: vec![], redo_marks: vec![], seen, corrected }
     }
 
@@ -489,7 +492,7 @@ impl Series {
                     if from.last() == Some(&mark) && (if undoing { e.doc.undo() } else { e.doc.redo() }) {
                         from.pop();
                         to.push(mark);
-                        e.seen = e.doc.revision();
+                        e.seen = e.doc.steps();
                         e.corrected = e.doc.perspective.is_some();
                     }
                 }
@@ -522,7 +525,7 @@ impl Series {
         let active = self.active;
         let single = self.entries.len() == 1;
         let Some(e) = self.entries.get_mut(active) else { return };
-        let rev = doc.revision();
+        let rev = doc.steps();
         let mut mark = None;
         if rev != e.seen {
             let steps = rev.saturating_sub(e.seen).clamp(1, UNDO_LIMIT as u64);
@@ -631,7 +634,7 @@ impl Series {
         let (from, to) = if undoing { (&mut e.undo_marks, &mut e.redo_marks) } else { (&mut e.redo_marks, &mut e.undo_marks) };
         let mark = from.pop().unwrap_or(0);
         to.push(mark);
-        e.seen = doc.revision();
+        e.seen = doc.steps();
         e.corrected = doc.perspective.is_some();
         // L'échelle commune appartient à la série : l'historique d'un
         // document lié ne la change pas (sauf correction de perspective, qui
@@ -1048,5 +1051,63 @@ mod tests {
         // L'écart-type d'une seule valeur n'existe pas.
         assert_eq!(s[0].1[0].3.std_dev(), None);
         assert!(s[1].1[0].3.std_dev().is_some_and(|sd| (sd - 21.2132).abs() < 1e-3));
+    }
+
+    /// Deux images, « même échelle » coupée, une mesure M posée sur la première.
+    fn two_with_mark() -> (Series, Document, u64) {
+        let mut doc = Document::new();
+        let mut s = Series::new();
+        s.add(vec![img("a.jpg"), img("b.jpg")], &mut doc);
+        s.activate(0, &mut doc);
+        s.set_shared_scale(false, &mut doc);
+        s.observe(&mut doc);
+        let m = doc.add(line(10.0));
+        s.observe(&mut doc);
+        (s, doc, m)
+    }
+
+    /// Un glisser de curseur observé à chaque image d'interface ne compte que
+    /// pour une étape : Ctrl+Z défait le glisser, puis l'échelle commune
+    /// cochée avant lui, puis la mesure — dans cet ordre.
+    #[test]
+    fn un_glisser_ne_compte_qu_une_etape_dans_la_serie() {
+        let (mut s, mut doc, m) = two_with_mark();
+        assert!(s.set_shared_scale(true, &mut doc));
+        s.observe(&mut doc);
+        let a = |b: f32| crate::ImageAdjust { brightness: b, ..Default::default() };
+        doc.set_adjust(a(0.01), false);
+        s.observe(&mut doc);
+        for i in 2..=30 {
+            doc.set_adjust(a(i as f32 / 100.0), true);
+            s.observe(&mut doc);
+        }
+        assert!(matches!(s.undo(&mut doc), Undone::Document));
+        assert!(doc.adjust.is_neutral());
+        assert!(matches!(s.undo(&mut doc), Undone::Series), "l'échelle commune avant la mesure");
+        assert!(!s.shared_scale());
+        assert!(doc.get(m).is_some());
+        assert!(matches!(s.undo(&mut doc), Undone::Document));
+        assert!(doc.get(m).is_none());
+    }
+
+    /// Même règle pour une rafale de flèches (`touch`).
+    #[test]
+    fn une_rafale_de_fleches_ne_compte_qu_une_etape_dans_la_serie() {
+        let (mut s, mut doc, m) = two_with_mark();
+        assert!(s.set_shared_scale(true, &mut doc));
+        s.observe(&mut doc);
+        doc.checkpoint();
+        doc.get_mut(m).unwrap().shape.translate(1.0, 0.0);
+        s.observe(&mut doc);
+        for _ in 0..20 {
+            doc.get_mut(m).unwrap().shape.translate(1.0, 0.0);
+            doc.touch();
+            s.observe(&mut doc);
+        }
+        assert!(matches!(s.undo(&mut doc), Undone::Document));
+        assert_eq!(doc.get(m).unwrap().shape, line(10.0), "la rafale entière est défaite");
+        assert!(matches!(s.undo(&mut doc), Undone::Series));
+        assert!(matches!(s.undo(&mut doc), Undone::Document));
+        assert!(doc.get(m).is_none());
     }
 }

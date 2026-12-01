@@ -752,11 +752,29 @@ impl MeterOscopeApp {
         self.sync_orientation();
         self.sync_flat();
         let Some(size) = self.work_image().map(|i| i.dimensions()) else { return };
-        if self.doc.crop_to(a, b, angle, size) {
+        // Image d'avant recadrage : corrigée de la perspective, ou la photo.
+        let base = self.doc.perspective.as_ref().map(|p| p.size).or(self.image.as_ref().map(|i| i.dimensions()));
+        if self.doc.crop_within(a, b, angle, size, base) {
             self.canvas.set_tool(Tool::Select);
             self.info(tr!("msg.cropped"));
         } else {
             self.error(tr!("msg.crop_invalid"));
+        }
+    }
+
+    /// Retire la correction de perspective (menu Image, barre d'état).
+    fn remove_perspective(&mut self) {
+        let cropped = self.doc.crop.is_some();
+        if self.doc.set_perspective(None, None) {
+            self.tell_crop_removed(cropped);
+        }
+    }
+
+    /// Corriger ou retirer la perspective retire le recadrage, pris dans
+    /// l'ancienne image corrigée : on le dit (Ctrl+Z rend les deux).
+    fn tell_crop_removed(&mut self, was_cropped: bool) {
+        if was_cropped && self.doc.crop.is_none() {
+            self.info(tr!("msg.crop_removed_by_perspective"));
         }
     }
 
@@ -965,7 +983,7 @@ impl MeterOscopeApp {
                         }
                         let reset = ui.add_enabled(self.doc.perspective.is_some(), egui::Button::new(tr!("image.perspective_reset")));
                         if reset.clicked() {
-                            self.doc.set_perspective(None, None);
+                            self.remove_perspective();
                         }
                         if ui.button(format!("✂  {}", tr!("image.crop"))).on_hover_text(tr!("tool_help.crop")).clicked() {
                             self.canvas.set_tool(Tool::Crop);
@@ -1081,7 +1099,7 @@ impl MeterOscopeApp {
                 if self.image.is_some() && self.doc.perspective.is_some() {
                     let resp = ui.add(egui::Label::new(tr!("status.perspective")).sense(egui::Sense::click())).on_hover_text(tr!("status.perspective_tip"));
                     if resp.double_clicked() {
-                        self.doc.set_perspective(None, None);
+                        self.remove_perspective();
                     }
                     ui.separator();
                 }
@@ -1276,12 +1294,13 @@ impl eframe::App for MeterOscopeApp {
             self.canvas.set_tool(Tool::Select);
             self.settings.set_calibration_unit(self.calibration.unit());
         }
-        let corrected = self.doc.perspective.clone();
+        let (corrected, cropped) = (self.doc.perspective.clone(), self.doc.crop.is_some());
         if self.perspective.show(&ctx, &mut self.doc) {
             self.canvas.set_tool(Tool::Select);
             if self.doc.perspective != corrected && !self.doc.calibration.is_calibrated() {
                 self.info(tr!("msg.perspective_no_scale"));
             }
+            self.tell_crop_removed(cropped);
         }
 
         self.help.show(&ctx);

@@ -28,9 +28,11 @@ impl Mapping for Frame<'_> {
 /// Image recadrée par `crop` ; hors de l'image d'origine, les pixels sont
 /// transparents. Un cadre droit à coins entiers copie les pixels ; un cadre
 /// incliné est rééchantillonné avec `filter` (`Shear` : Lanczos). `None` si
-/// le cadre est inutilisable.
+/// le cadre est inutilisable, ou démesuré pour cette image ([`Crop::fits`] :
+/// projet ou session abîmés) : rien n'est alloué, on travaille sur l'image
+/// entière.
 pub fn crop_image(image: &RgbaImage, crop: &Crop, filter: RotationFilter) -> Option<RgbaImage> {
-    if !crop.is_valid() || image.width() == 0 || image.height() == 0 {
+    if !crop.fits(image.dimensions()) || image.width() == 0 || image.height() == 0 {
         return None;
     }
     if !crop.is_exact() {
@@ -84,6 +86,20 @@ mod tests {
         assert_eq!(out.get_pixel(0, 2), img.get_pixel(35, 0));
         assert_eq!(out.get_pixel(0, 0)[3], 0);
         assert_eq!(out.get_pixel(9, 4)[3], 0);
+    }
+
+    /// Un cadre démesuré (fichier abîmé) est ignoré sans rien allouer : on
+    /// travaille sur la photo.
+    #[test]
+    fn cadre_demesure_ignore() {
+        let img = test_image(40, 30);
+        let huge = Crop { origin: Pt::new(-10.0, -10.0), angle: 2.0, size: (150_000, 80_000) };
+        assert!(crop_image(&img, &huge, RotationFilter::Bicubic).is_none());
+        let straight = Crop { angle: 0.0, origin: Pt::new(0.0, 0.0), ..huge.clone() };
+        assert!(crop_image(&img, &straight, RotationFilter::Bicubic).is_none());
+        let mut doc = Document::new();
+        doc.crop = Some(huge);
+        assert!(work_image(&img, &doc, RotationFilter::Bicubic).is_none());
     }
 
     /// Un cadre incliné rééchantillonne : un repère de la photo se retrouve

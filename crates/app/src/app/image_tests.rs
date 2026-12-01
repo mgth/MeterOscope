@@ -185,6 +185,36 @@ fn session_garde_recadrage_et_reglage() {
     assert_eq!(work(&mut next).dimensions(), (20, 16));
 }
 
+/// Un projet ou une session dont le cadre est démesuré (fichier abîmé ou
+/// modifié à la main) s'ouvre sans rien allouer : on travaille sur la photo.
+#[test]
+fn cadre_demesure_relu_sans_allocation() {
+    let (ctx, mut app) = start();
+    app.add_image(&ctx, photo(40, 30), None);
+    app.doc.crop = Some(Crop { origin: Pt::new(-5.0, -5.0), angle: 2.0, size: (150_000, 80_000) });
+    assert_eq!(work(&mut app).dimensions(), (40, 30));
+}
+
+/// Retirer la perspective retire le recadrage pris dans l'image corrigée,
+/// et le dit ; Ctrl+Z rend les deux.
+#[test]
+fn retirer_la_perspective_annonce_la_fin_du_recadrage() {
+    let (ctx, mut app) = start();
+    app.add_image(&ctx, photo(60, 40), None);
+    let quad = [Pt::new(8.0, 6.0), Pt::new(50.0, 9.0), Pt::new(54.0, 33.0), Pt::new(5.0, 30.0)];
+    let p = meteroscope_core::Perspective::from_quad(quad, (60, 40), None).unwrap();
+    assert!(app.doc.set_perspective(Some(p), None));
+    app.crop_to(Pt::new(2.0, 2.0), Pt::new(20.0, 20.0), 0.0);
+    assert!(app.doc.crop.is_some());
+    app.toast = None;
+    app.remove_perspective();
+    assert!(app.doc.crop.is_none() && app.doc.perspective.is_none());
+    let (msg, err, _) = app.toast.clone().expect("message");
+    assert!(!err && msg == meteroscope_i18n::tr!("msg.crop_removed_by_perspective"));
+    assert!(app.doc.undo());
+    assert!(app.doc.crop.is_some() && app.doc.perspective.is_some());
+}
+
 /// Sur le flux, le recadrage est refusé dès qu'on choisit l'outil.
 #[test]
 fn recadrage_refuse_sur_le_flux() {

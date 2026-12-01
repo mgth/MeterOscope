@@ -27,7 +27,9 @@
   l'image de travail. Mesures, échelle (inchangée en unités par pixel), redressement, perspective et
   barre d'échelle suivent ; une mesure qui sort du cadre est gardée. Un cadre tracé sur une photo
   redressée donne une image droite. La photo d'origine n'est jamais modifiée : le recadrage est
-  enregistré dans le projet et rejoué à l'ouverture. Refusé sur le flux de la caméra.
+  enregistré dans le projet et rejoué à l'ouverture. Corriger ou retirer la perspective retire le
+  recadrage (pris dans l'ancienne image corrigée), avec un message ; Ctrl+Z rend les deux. Refusé
+  sur le flux de la caméra.
 - Luminosité, contraste, niveaux de gris et négatif propres à chaque image (menu Image) :
   enregistrés dans le projet, annulables (un pas par geste de curseur), appliqués à l'écran et à
   tous les exports de l'image (PNG, copie, SVG intégré, PDF, exports de série). Profil d'intensité
@@ -93,6 +95,11 @@
   après une capture ou un changement de résolution fait ce qu'on attend.
 - Luminosité et contraste ne s'appliquent plus à toutes les images d'un export de série ni ne se
   perdent en ouvrant une image : ils appartiennent désormais à chaque image.
+- Dans une série, une rafale de flèches, un réglage continu de couleur ou un glisser de curseur ne
+  compte plus que pour une étape : Ctrl+Z défait de nouveau les étapes dans l'ordre où elles ont
+  été faites, et les longues rafales n'effacent plus les étapes plus anciennes.
+- Détection : les marges transparentes d'une image corrigée de la perspective ou recadrée de biais
+  comptent comme fond (hors du seuil automatique), au lieu de passer pour du noir collé au bord.
 
 Les projets enregistrés par les versions précédentes s'ouvrent toujours. Un projet utilise la
 version 2 du format, que les versions 1.1 et antérieures refusent, dès que celles-ci le liraient de
