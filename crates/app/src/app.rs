@@ -961,6 +961,8 @@ impl MeterOscopeApp {
                     }
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    crate::help::kofi_button(ui, "Ko-fi", 14.0);
+                    ui.separator();
                     if ui.button("1:1").on_hover_text(tr!("zoom.actual_tip")).clicked() {
                         self.canvas.zoom_actual();
                     }
@@ -1049,6 +1051,10 @@ impl MeterOscopeApp {
             if let Some(p) = crate::settings::welcome_recent(ui, &self.settings) {
                 self.open_paths(&ctx, vec![p]);
             }
+            ui.add_space(28.0);
+            ui.label(tr!("about.support"));
+            ui.add_space(6.0);
+            crate::help::kofi_button(ui, tr!("about.kofi"), 17.0);
         });
     }
 }
