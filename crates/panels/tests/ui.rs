@@ -123,6 +123,87 @@ fn appui_long_relache_sur_place_puis_clic() {
 }
 
 #[test]
+fn appui_long_choisit_l_outil_au_point_de_relachement() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    hold(&mut harness, "Cercle", 0.6);
+    let target = harness.get_by_label("Cercle 3 points").rect().center();
+    let next = harness.get_by_label("Arc").rect().center();
+    harness.hover_at(target);
+    harness.step();
+    // Relâchement sur « Cercle 3 points », puis le pointeur continue sur « Arc »
+    // dans la même image (`event` en ferait deux images distinctes).
+    let events = &mut harness.input_mut().events;
+    events.push(egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    events.push(egui::Event::PointerMoved(next));
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+}
+
+#[test]
+fn contact_annule_arrete_l_appui_long() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    hold(&mut harness, "Cercle", 0.6);
+    harness.event(egui::Event::PointerGone);
+    harness.step();
+    harness.key_press(egui::Key::Escape);
+    harness.step();
+    harness.step();
+    // Un clic court suivant choisit bien l'outil montré.
+    harness.get_by_label("Cercle").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle));
+}
+
+#[test]
+fn appui_long_du_bouton_du_milieu_n_ouvre_rien() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    let at = harness.get_by_label("Cercle").rect().center();
+    harness.hover_at(at);
+    harness.step();
+    let middle = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    harness.event(middle(true));
+    for _ in 0..12 {
+        harness.step();
+    }
+    assert!(harness.query_by_label("Cercle 3 points").is_none());
+    harness.event(middle(false));
+    harness.step();
+}
+
+#[test]
+fn second_appui_long_garde_le_volet_ouvert() {
+    meteroscope_i18n::set_language("fr");
+    let mut harness = palette_harness_timed();
+    harness.run();
+    let at = hold(&mut harness, "Cercle", 0.6);
+    pointer(&harness, at, false);
+    harness.step();
+    harness.step();
+    // Second appui long sur le bouton du groupe, volet ouvert (« Cercle » y
+    // figure aussi : on appuie au même endroit que la première fois).
+    pointer(&harness, at, true);
+    for _ in 0..12 {
+        harness.step();
+    }
+    pointer(&harness, at, false);
+    harness.step();
+    harness.step();
+    assert!(harness.query_by_label("Cercle 3 points").is_some(), "le volet reste ouvert");
+    harness.get_by_label("Cercle 3 points").click();
+    harness.step();
+    harness.step();
+    assert_eq!(harness.state().0, Tool::Draw(ShapeKind::Circle3));
+}
+
+#[test]
 fn clic_court_sur_un_groupe_choisit_son_outil() {
     meteroscope_i18n::set_language("fr");
     let mut harness = palette_harness_timed();

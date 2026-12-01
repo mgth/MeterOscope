@@ -310,9 +310,21 @@ fn group_button(ui: &mut Ui, group: &ToolGroup, tool: &mut Tool, memory: &GroupT
     // sur place (le volet reste ouvert) et on clique l'outil voulu.
     let armed_id = response.id.with("appui_long");
     let was_armed = ui.data(|d| d.get_temp::<bool>(armed_id)).unwrap_or(false);
-    let long_press = !was_armed && response.is_pointer_button_down_on() && held_long_enough(ui);
+    let (pointer, down, released, release_pos, cancelled) = ui.input(|i| {
+        let release_pos = i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        });
+        // Contact tactile annulé par le système, ou pointeur sorti de la fenêtre :
+        // il n'y aura pas de relâchement, l'appui long s'arrête là.
+        let cancelled = i.events.iter().any(|e| {
+            matches!(e, egui::Event::PointerGone | egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. })
+        });
+        (i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.primary_released(), release_pos, cancelled)
+    });
+    // Seul le bouton principal arme l'appui long (le clic droit ouvre déjà le volet).
+    let long_press = !was_armed && down && !cancelled && response.is_pointer_button_down_on() && held_long_enough(ui);
     let armed = was_armed || long_press;
-    let (pointer, down, released) = ui.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down(), i.pointer.primary_released()));
 
     // Le relâchement d'un appui long n'est pas un clic sur le bouton.
     let clicked = response.clicked() && !armed;
@@ -325,7 +337,9 @@ fn group_button(ui: &mut Ui, group: &ToolGroup, tool: &mut Tool, memory: &GroupT
         .align(RectAlign::RIGHT_START)
         .gap(4.0)
         .open_memory(open_flyout.then_some(SetOpenCommand::Bool(true)))
-        .close_behavior(PopupCloseBehavior::CloseOnClick)
+        // Pendant un appui long, son relâchement ne ferme pas le volet (même
+        // volet déjà ouvert) : seul le choix d'un outil le ferme.
+        .close_behavior(if armed { PopupCloseBehavior::IgnoreClicks } else { PopupCloseBehavior::CloseOnClick })
         .show(|ui| {
             ui.label(RichText::new(group.name()).small().weak());
             ui.horizontal(|ui| {
@@ -337,7 +351,10 @@ fn group_button(ui: &mut Ui, group: &ToolGroup, tool: &mut Tool, memory: &GroupT
                         // Glisser en cours : l'outil sous le pointeur est mis en évidence.
                         ui.painter().rect_stroke(r.rect, 6.0, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
                     }
-                    if r.clicked() || (under && released) {
+                    // L'outil choisi est celui sous le point de relâchement, pas
+                    // sous la dernière position (le pointeur a pu repartir).
+                    let released_here = armed && released && release_pos.or(pointer).is_some_and(|p| r.rect.contains(p));
+                    if r.clicked() || released_here {
                         *tool = t;
                         ui.close();
                     }
@@ -345,7 +362,7 @@ fn group_button(ui: &mut Ui, group: &ToolGroup, tool: &mut Tool, memory: &GroupT
             });
         });
     // L'appui long se termine au relâchement, où qu'il ait lieu.
-    let still_armed = armed && !released && (down || response.is_pointer_button_down_on());
+    let still_armed = armed && !released && !cancelled && (down || response.is_pointer_button_down_on());
     if still_armed != was_armed {
         ui.data_mut(|d| d.insert_temp(armed_id, still_armed));
     }
