@@ -6,7 +6,7 @@ use crate::detect_view::DetectView;
 use egui::{Align, Color32, ColorImage, Layout, RichText, TextureHandle, TextureOptions, Ui};
 use image::RgbaImage;
 use meteroscope_canvas::Canvas;
-use meteroscope_core::{Document, Orientation, Tool};
+use meteroscope_core::{Document, ImageAdjust, Orientation, Tool};
 use meteroscope_io as io;
 use meteroscope_panels::{CalibrationDialog, PerspectiveDialog};
 use crate::clipboard::Pasted;
@@ -27,6 +27,8 @@ mod shell_tests;
 mod undo_tests;
 #[cfg(test)]
 mod open_tests;
+#[cfg(test)]
+mod image_tests;
 
 #[derive(PartialEq)]
 enum Mode {
@@ -47,18 +49,20 @@ pub struct MeterOscopeApp {
     applied: Orientation,
     /// Orientation de l'image telle qu'elle est dans le fichier `image_path`.
     file_orientation: Orientation,
-    /// Image corrigée de la perspective (`Document::perspective`), sur
-    /// laquelle on travaille alors ; reconstruite à partir de `image`.
+    /// Image corrigée de la perspective (`Document::perspective`) et
+    /// recadrée (`Document::crop`), sur laquelle on travaille alors ;
+    /// reconstruite à partir de `image`.
     flat: Option<Flat>,
     /// `flat` vient de changer : texture à refaire, vue à réajuster.
     flat_changed: bool,
     texture: Option<TextureHandle>,
     /// Filtre de redressement (`None` : rotation par la carte graphique).
     filter: Option<io::RotationFilter>,
-    /// Ce que contient `texture` : génération de l'image, et rotation et
-    /// filtre si elle est redressée (`NO_KEY` : droite, pivotée à l'affichage).
-    texture_state: (u64, TexKey),
-    /// Image redressée (avant luminosité/contraste), gardée tant que l'image,
+    /// Ce que contient `texture` : génération de l'image, rotation et
+    /// filtre si elle est redressée (`NO_KEY` : droite, pivotée à
+    /// l'affichage), et réglage d'affichage du document.
+    texture_state: TexState,
+    /// Image redressée (avant réglage d'affichage), gardée tant que l'image,
     /// l'angle et le filtre ne changent pas.
     straight: Option<Straight>,
     /// Redressement en cours de calcul hors du fil d'interface.
@@ -69,8 +73,9 @@ pub struct MeterOscopeApp {
     project_path: Option<PathBuf>,
     /// Série d'images du projet ; `doc` et `image` sont ceux de l'image affichée.
     series: series::SeriesState,
-    brightness: f32,
-    contrast: f32,
+    /// Un glisser de curseur de réglage (luminosité, contraste) a déjà posé
+    /// son pas d'annulation : les valeurs suivantes le prolongent.
+    adjust_drag: bool,
     canvas: Canvas,
     calibration: CalibrationDialog,
     perspective: PerspectiveDialog,
@@ -103,6 +108,8 @@ pub struct MeterOscopeApp {
 type TexKey = (f64, Option<io::RotationFilter>);
 /// Texture non redressée.
 const NO_KEY: TexKey = (0.0, None);
+/// Génération de l'image, redressement et réglage d'affichage d'une texture.
+type TexState = (u64, TexKey, ImageAdjust);
 
 struct Straight {
     key: TexKey,
@@ -119,13 +126,14 @@ struct Job {
 }
 
 struct Flat {
-    /// Correction et filtre pour lesquels `image` a été construite.
-    key: (meteroscope_core::Perspective, io::RotationFilter),
-    /// `None` : correction inapplicable (projet abîmé), on montre la photo.
+    /// Correction, recadrage et filtre pour lesquels `image` a été construite.
+    key: (Option<meteroscope_core::Perspective>, Option<meteroscope_core::Crop>, io::RotationFilter),
+    /// `None` : correction et recadrage inapplicables (projet abîmé), on montre la photo.
     image: Option<Arc<RgbaImage>>,
 }
 
-/// Image de travail : la photo, ou sa version corrigée de la perspective.
+/// Image de travail : la photo, ou sa version corrigée de la perspective
+/// et recadrée.
 /// Fonction libre pour n'emprunter que ces deux champs.
 fn work<'a>(flat: &'a Option<Flat>, image: &'a Option<Arc<RgbaImage>>) -> Option<&'a Arc<RgbaImage>> {
     flat.as_ref().and_then(|f| f.image.as_ref()).or(image.as_ref())
@@ -168,15 +176,14 @@ impl MeterOscopeApp {
             flat_changed: false,
             texture: None,
             filter: settings.filter(),
-            texture_state: (0, NO_KEY),
+            texture_state: (0, NO_KEY, ImageAdjust::default()),
             straight: None,
             job: None,
             failed: None,
             image_path: None,
             project_path: None,
             series: series::SeriesState::default(),
-            brightness: 0.0,
-            contrast: 0.0,
+            adjust_drag: false,
             canvas: Canvas::default(),
             calibration: CalibrationDialog::default(),
             perspective: PerspectiveDialog::default(),
@@ -221,23 +228,28 @@ impl MeterOscopeApp {
 
     // ---------- image ----------
 
-    /// Image de travail : la photo, ou sa version corrigée de la perspective.
-    /// C'est elle que l'on affiche, mesure et exporte.
+    /// Image de travail : la photo, ou sa version corrigée de la perspective
+    /// et recadrée. C'est elle que l'on affiche, mesure et exporte (réglée
+    /// pour l'affichage et les exports, telle quelle pour les profils et la
+    /// détection).
     fn work_image(&self) -> Option<&RgbaImage> {
         work(&self.flat, &self.image).map(|img| &**img)
     }
 
-    /// Met l'image corrigée en accord avec `Document::perspective` (outil,
-    /// annulation, projet ouvert, changement de filtre…).
+    /// Met l'image de travail en accord avec `Document::perspective` et
+    /// `Document::crop` (outil, annulation, projet ouvert, changement de filtre…).
     fn sync_flat(&mut self) {
         // Sans filtre choisi (rotation par la carte graphique) : Lanczos.
         let filter = self.filter.unwrap_or_default();
-        let wanted = self.image.as_ref().and(self.doc.perspective.as_ref()).map(|p| (p, filter));
-        if self.flat.as_ref().map(|f| (&f.key.0, f.key.1)) == wanted {
+        let (p, c) = (self.doc.perspective.as_ref(), self.doc.crop.as_ref());
+        let wanted = self.image.as_ref().filter(|_| p.is_some() || c.is_some()).map(|_| (p, c, filter));
+        if self.flat.as_ref().map(|f| (f.key.0.as_ref(), f.key.1.as_ref(), f.key.2)) == wanted {
             return;
         }
         self.flat = match (wanted, &self.image) {
-            (Some((p, filter)), Some(img)) => Some(Flat { key: (p.clone(), filter), image: io::warp_perspective(img, p, filter).map(Arc::new) }),
+            (Some((p, c, filter)), Some(img)) => {
+                Some(Flat { key: (p.cloned(), c.cloned(), filter), image: io::work_image(img, &self.doc, filter).map(Arc::new) })
+            }
             _ => None,
         };
         self.flat_changed = true;
@@ -264,8 +276,8 @@ impl MeterOscopeApp {
     }
 
     /// Ce que la texture devrait contenir avec ce qui est disponible.
-    fn target_state(&self) -> (u64, TexKey) {
-        (self.image_gen, if self.have_straight() { self.wanted_key() } else { NO_KEY })
+    fn target_state(&self) -> TexState {
+        (self.image_gen, if self.have_straight() { self.wanted_key() } else { NO_KEY }, self.doc.adjust)
     }
 
     /// Un redressement est à calculer et aucun calcul n'occupe le fil de travail.
@@ -390,11 +402,11 @@ impl MeterOscopeApp {
             }
         };
         let adjusted;
-        let shown = if self.brightness != 0.0 || self.contrast != 0.0 {
-            adjusted = io::adjust(base, self.brightness, self.contrast);
-            &adjusted
-        } else {
+        let shown = if self.doc.adjust.is_neutral() {
             base
+        } else {
+            adjusted = io::adjust_image(base, &self.doc.adjust);
+            &adjusted
         };
         let ci = ColorImage::from_rgba_unmultiplied([shown.width() as usize, shown.height() as usize], shown.as_raw());
         let opts = TextureOptions { magnification: egui::TextureFilter::Nearest, ..TextureOptions::LINEAR };
@@ -436,8 +448,6 @@ impl MeterOscopeApp {
         self.applied = Orientation::IDENTITY;
         self.file_orientation = Orientation::IDENTITY;
         self.series_reset();
-        self.brightness = 0.0;
-        self.contrast = 0.0;
         self.close_dialogs();
         self.canvas.cancel();
         self.canvas.set_tool(Tool::Select);
@@ -482,8 +492,6 @@ impl MeterOscopeApp {
             project_path: self.project_path.take(),
             doc: std::mem::take(&mut self.doc),
             series: self.series_take(),
-            brightness: self.brightness,
-            contrast: self.contrast,
             marks: std::mem::take(&mut self.marks),
         }
     }
@@ -497,8 +505,6 @@ impl MeterOscopeApp {
         self.project_path = w.project_path;
         self.doc = w.doc;
         self.series_put(w.series);
-        self.brightness = w.brightness;
-        self.contrast = w.contrast;
         self.marks = w.marks;
         self.session_unpark();
         self.mode_image();
@@ -685,7 +691,7 @@ impl MeterOscopeApp {
         }
         if let Some(p) = self.save_dialog(tr!("dialog.export_image"), tr!("file.measurements_suffix"), "png") {
             let Some(img) = self.work_image() else { return };
-            let base = io::adjust(img, self.brightness, self.contrast);
+            let base = io::adjust_image(img, &self.doc.adjust);
             let r = io::save_image(&io::render_view(&base, &self.doc, self.filter.unwrap_or_default()), &p);
             self.report(r, tr!("msg.image_exported"));
         }
@@ -716,7 +722,7 @@ impl MeterOscopeApp {
         self.sync_orientation();
         self.sync_flat();
         let Some(img) = self.work_image() else { return };
-        let out = io::render_view(&io::adjust(img, self.brightness, self.contrast), &self.doc, self.filter.unwrap_or_default());
+        let out = io::render_view(&io::adjust_image(img, &self.doc.adjust), &self.doc, self.filter.unwrap_or_default());
         ctx.copy_image(ColorImage::from_rgba_unmultiplied([out.width() as usize, out.height() as usize], out.as_raw()));
         self.info(tr!("msg.image_copied"));
     }
@@ -733,6 +739,41 @@ impl MeterOscopeApp {
             self.sync_flat();
             self.flat_changed = false;
             self.canvas.fit();
+        }
+    }
+
+    /// Recadre l'image de travail au cadre de coins `a`, `b` orienté à
+    /// `angle` degrés (outil Recadrer, rectangle sélectionné), en un pas
+    /// d'annulation.
+    fn crop_to(&mut self, a: meteroscope_core::Pt, b: meteroscope_core::Pt, angle: f64) {
+        if self.mode != Mode::Image {
+            return;
+        }
+        self.sync_orientation();
+        self.sync_flat();
+        let Some(size) = self.work_image().map(|i| i.dimensions()) else { return };
+        if self.doc.crop_to(a, b, angle, size) {
+            self.canvas.set_tool(Tool::Select);
+            self.info(tr!("msg.cropped"));
+        } else {
+            self.error(tr!("msg.crop_invalid"));
+        }
+    }
+
+    /// Cadre du rectangle sélectionné, s'il y en a un.
+    fn selected_rect(&self) -> Option<(meteroscope_core::Pt, meteroscope_core::Pt, f64)> {
+        match self.doc.selected().map(|m| &m.shape) {
+            Some(meteroscope_core::Shape::Rect { a, b, angle }) => Some((*a, *b, *angle)),
+            _ => None,
+        }
+    }
+
+    /// Sur le flux, le recadrage est refusé comme la perspective : il
+    /// transforme les pixels d'une image fixe.
+    fn refuse_crop_on_stream(&mut self) {
+        if self.mode == Mode::Camera && self.canvas.tool() == Tool::Crop {
+            self.canvas.set_tool(Tool::Select);
+            self.error(tr!("msg.crop_live"));
         }
     }
 
@@ -926,6 +967,21 @@ impl MeterOscopeApp {
                         if reset.clicked() {
                             self.doc.set_perspective(None, None);
                         }
+                        if ui.button(format!("✂  {}", tr!("image.crop"))).on_hover_text(tr!("tool_help.crop")).clicked() {
+                            self.canvas.set_tool(Tool::Crop);
+                            ui.close();
+                        }
+                        let rect = self.selected_rect();
+                        let to_rect = ui
+                            .add_enabled(rect.is_some(), egui::Button::new(tr!("image.crop_selection")))
+                            .on_disabled_hover_text(tr!("image.crop_selection_off"));
+                        if let (true, Some((a, b, angle))) = (to_rect.clicked(), rect) {
+                            self.crop_to(a, b, angle);
+                        }
+                        let reset = ui.add_enabled(self.doc.crop.is_some(), egui::Button::new(tr!("image.crop_reset")));
+                        if reset.clicked() {
+                            self.doc.remove_crop();
+                        }
                         ui.menu_button(tr!("image.filter"), |ui| {
                             let mut wanted = self.filter;
                             ui.radio_value(&mut wanted, None, tr!("filter.gpu")).on_hover_text(tr!("filter.gpu_tip"));
@@ -937,17 +993,7 @@ impl MeterOscopeApp {
                             self.set_filter(wanted);
                         });
                         ui.separator();
-                        let mut changed = false;
-                        changed |= ui.add(egui::Slider::new(&mut self.brightness, -1.0..=1.0).text(tr!("image.brightness"))).changed();
-                        changed |= ui.add(egui::Slider::new(&mut self.contrast, -1.0..=1.0).text(tr!("image.contrast"))).changed();
-                        if ui.button(tr!("image.reset")).clicked() {
-                            self.brightness = 0.0;
-                            self.contrast = 0.0;
-                            changed = true;
-                        }
-                        if changed {
-                            self.refresh_texture(&ctx);
-                        }
+                        self.adjust_menu(ui);
                         ui.separator();
                         meteroscope_panels::scale_bar_menu(ui, &mut self.doc);
                     });
@@ -977,6 +1023,27 @@ impl MeterOscopeApp {
                 });
             });
         });
+    }
+
+    /// Réglage d'affichage de l'image (menu Image) : un pas d'annulation par
+    /// geste, pas un par valeur traversée en glissant.
+    fn adjust_menu(&mut self, ui: &mut Ui) {
+        let mut a = self.doc.adjust;
+        let b = ui.add(egui::Slider::new(&mut a.brightness, -1.0..=1.0).text(tr!("image.brightness")));
+        let c = ui.add(egui::Slider::new(&mut a.contrast, -1.0..=1.0).text(tr!("image.contrast")));
+        ui.checkbox(&mut a.grayscale, tr!("image.grayscale")).on_hover_text(tr!("image.grayscale_tip"));
+        ui.checkbox(&mut a.invert, tr!("image.invert")).on_hover_text(tr!("image.invert_tip"));
+        if ui.add_enabled(!a.is_neutral(), egui::Button::new(tr!("image.reset"))).clicked() {
+            a = ImageAdjust::default();
+        }
+        if b.drag_started() || c.drag_started() {
+            self.adjust_drag = false;
+        }
+        let dragging = b.dragged() || c.dragged();
+        if a != self.doc.adjust {
+            self.doc.set_adjust(a, dragging && self.adjust_drag);
+            self.adjust_drag = dragging;
+        }
     }
 
     fn status_bar(&mut self, ui: &mut Ui, cursor: Option<meteroscope_core::Pt>) {
@@ -1015,6 +1082,13 @@ impl MeterOscopeApp {
                     let resp = ui.add(egui::Label::new(tr!("status.perspective")).sense(egui::Sense::click())).on_hover_text(tr!("status.perspective_tip"));
                     if resp.double_clicked() {
                         self.doc.set_perspective(None, None);
+                    }
+                    ui.separator();
+                }
+                if self.image.is_some() && self.doc.crop.is_some() {
+                    let resp = ui.add(egui::Label::new(tr!("status.cropped")).sense(egui::Sense::click())).on_hover_text(tr!("status.cropped_tip"));
+                    if resp.double_clicked() {
+                        self.doc.remove_crop();
                     }
                     ui.separator();
                 }
@@ -1158,6 +1232,7 @@ impl eframe::App for MeterOscopeApp {
             if err { self.error(msg) } else { self.info(msg) }
         }
 
+        self.refuse_crop_on_stream();
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| match self.mode {
             Mode::Camera => cursor = self.live_view(ui),
             Mode::Image if self.image.is_none() => self.welcome(ui),
@@ -1178,6 +1253,9 @@ impl eframe::App for MeterOscopeApp {
                 }
                 if let Some(id) = out.created {
                     self.profiles.created(&mut self.doc, id);
+                }
+                if let Some((a, b, angle)) = out.crop_rect {
+                    self.crop_to(a, b, angle);
                 }
                 if let Some((a, b)) = out.calibration_segment {
                     self.calibration.open(a.dist(b));

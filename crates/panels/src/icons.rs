@@ -82,6 +82,12 @@ pub fn paint_tool_icon(painter: &Painter, rect: Rect, tool: Tool, color: Color32
                 dot(c);
             }
         }
+        Tool::Crop => {
+            // Deux équerres croisées : le cadre d'un recadrage.
+            painter.add(Shape::line(vec![p(0.28, 0.04), p(0.28, 0.72), p(0.96, 0.72)], stroke));
+            painter.add(Shape::line(vec![p(0.04, 0.28), p(0.72, 0.28), p(0.72, 0.96)], stroke));
+            painter.rect_filled(Rect::from_min_max(p(0.28, 0.28), p(0.72, 0.72)), 0.0, light);
+        }
         Tool::Draw(kind) => match kind {
             ShapeKind::Length => {
                 let (a, b) = (p(0.14, 0.80), p(0.86, 0.20));

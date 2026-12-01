@@ -13,7 +13,8 @@ JSON, l'anglais sert de référence).
 - **Sources** : photo (EXIF pris en compte), image collée, caméra ou microscope USB en direct
   (mesure sur le flux, réticule gradué, capture), série de plusieurs images dans un même projet.
 - **Référence** : échelle sur un segment de longueur connue, préréglages nommés, redressement
-  d'une photo inclinée, correction de perspective d'une photo prise de biais.
+  d'une photo inclinée, correction de perspective d'une photo prise de biais, recadrage (la photo
+  d'origine n'est jamais modifiée).
 - **Mesures** : longueur, chemin, distance point-droite, écart entre parallèles, profil
   d'intensité (largeur entre deux bords au sous-pixel), angle, inclinaison entre deux segments,
   rectangle (droit ou incliné), surface, cercle (centre-bord ou 3 points), arc, ellipse, comptage
@@ -21,7 +22,9 @@ JSON, l'anglais sert de référence).
 - **Annotations** : texte et flèche.
 - **Aide au tracé** : loupe, aimantation aux points remarquables, contrainte avec Maj.
 - **Détection automatique** d'objets par seuillage : une surface par objet.
-- **Image** : quarts de tour, miroirs, luminosité/contraste, barre d'échelle.
+- **Image** : quarts de tour, miroirs, recadrage, luminosité, contraste, niveaux de gris et
+  négatif propres à chaque image (appliqués aux exports ; profil et détection lisent l'image non
+  réglée), barre d'échelle.
 - **Exports** : CSV, image annotée, SVG, rapport PDF, copie dans le presse-papiers.
 
 ## Formats
@@ -51,7 +54,7 @@ JSON, l'anglais sert de référence).
 | Flèches / Maj+flèches | Déplacer la sélection d'un / dix pixels image ; seulement la poignée cliquée en dernier s'il y en a une |
 | Entrée, double-clic | Terminer un chemin ou une surface |
 | Maj / Alt (pendant le tracé) | Contraindre / sans aimantation |
-| S, E, H, Q | Sélection, échelle, redresser, perspective |
+| S, E, H, Q, K | Sélection, échelle, redresser, perspective, recadrer |
 | L, B, D, G, W | Longueur, chemin, point-droite, parallèles, profil |
 | A, I | Angle, inclinaison |
 | R, O, P | Rectangle, rectangle 3 points, surface |

@@ -147,6 +147,8 @@ pub enum Tool {
     /// Cliquer les quatre coins d'un objet rectangulaire photographié de
     /// biais : la photo est reprojetée pour le redresser (`Document::perspective`).
     Perspective,
+    /// Tracer un rectangle : l'image de travail est recadrée (`Document::crop`).
+    Crop,
     /// Créer une mesure du type donné.
     Draw(ShapeKind),
 }

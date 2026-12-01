@@ -5,8 +5,9 @@
 //! pleine résolution dans un fil dédié, puis crée une mesure de surface par
 //! objet, annulable d'un seul Ctrl+Z.
 //!
-//! La détection travaille sur l'image d'origine : le réglage
-//! luminosité/contraste, purement visuel, n'en change pas le résultat, et
+//! La détection travaille sur l'image de travail non réglée : le réglage
+//! d'affichage (luminosité, contraste, gris, négatif), purement visuel, n'en
+//! change pas le résultat, et
 //! l'aperçu est calculé sur les mêmes valeurs que le résultat.
 
 use egui::{ColorImage, RichText, TextureHandle, TextureOptions, Ui};

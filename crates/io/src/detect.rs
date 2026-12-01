@@ -12,7 +12,9 @@
 //!    extérieur suivi le long des bords de pixels puis simplifié
 //!    (Douglas-Peucker).
 //!
-//! Travaille sur l'image d'origine (sans le réglage luminosité/contraste) :
+//! Travaille sur l'image de travail non réglée (orientée, corrigée de la
+//! perspective et recadrée, mais sans luminosité, contraste, niveaux de gris
+//! ni négatif, qui ne sont qu'un réglage d'affichage) :
 //! l'aperçu et le résultat sont ainsi calculés sur les mêmes valeurs.
 
 use image::RgbaImage;
