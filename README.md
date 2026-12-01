@@ -34,7 +34,7 @@ JSON, l'anglais sert de référence).
 | | Formats |
 |---|---|
 | Ouverture | Images PNG, JPEG, BMP, TIFF, WebP, GIF ; projet `.meteroscope` (une image ou une série) |
-| Export | CSV (mesures, série, courbe de profil), image annotée PNG, SVG (image intégrée ou liée), rapport PDF ; PNG, SVG et PDF aussi pour toute une série |
+| Export | CSV (mesures, série, courbe de profil), image annotée PNG, SVG (image intégrée ou liée), rapport PDF ; PNG, SVG (image intégrée) et PDF aussi pour toute une série |
 
 ## Raccourcis
 
