@@ -1,6 +1,6 @@
 # Historique des versions
 
-## 1.2.0 — non publiée
+## 1.2.0 — 2026-12-01
 
 ### Nouveautés
 
