@@ -19,7 +19,7 @@ italien, polonais, portugais du Brésil, japonais, coréen, chinois simplifié).
 
 | Crate | Rôle | Dépend de |
 |---|---|---|
-| `crates/i18n` (`meteroscope-i18n`) | Traductions : catalogues JSON clé → texte (`locales/`, anglais en secours), macro `tr!`, langue du système par défaut, changement à chaud | serde_json, sys-locale |
+| `crates/i18n` (`meteroscope-i18n`) | Traductions : catalogues JSON clé → texte (`locales/`, anglais en secours), macro `tr!`, langue du système par défaut, changement à chaud | mgth-i18n, sys-locale |
 | `crates/core` (`meteroscope-core`) | Modèle pur (ni egui ni E/S) : géométrie, formes et valeurs, étalonnage, préréglages d'échelle, orientation, perspective (homographie), profil d'intensité (bords sur la courbe 1D), groupes, barre d'échelle, mise à l'échelle entre résolutions, série d'images, document, annuler/rétablir, stats | i18n, serde |
 | `crates/canvas` (`meteroscope-canvas`) | Vue image : zoom/déplacement, tracé et édition des mesures et annotations, aimantation, loupe, barre d'échelle à l'écran | core, i18n, egui |
 | `crates/panels` (`meteroscope-panels`) | Palette d'outils groupée, liste des mesures (par groupe, sélection multiple) et stats, dialogues d'échelle et de perspective, préréglages, profil, barre d'échelle | core, i18n, egui |

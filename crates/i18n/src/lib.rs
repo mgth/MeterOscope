@@ -1,17 +1,19 @@
 //! Traductions de l'interface : mêmes langues et mêmes règles de choix que
 //! LittleBigMouse (catalogues JSON clé → texte, anglais en secours).
 //!
-//! ```ignore
-//! ui.label(tr!("panel.measurements"));
-//! ui.label(tr!("calib.segment", px = 12.5));   // « Segment tracé : {px} px »
+//! ```
+//! use meteroscope_i18n::{set_language, tr};
+//!
+//! set_language("fr");
+//! assert_eq!(tr!("panel.measurements"), "Mesures");
+//! assert_eq!(tr!("calib.segment", px = "12,5"), "Segment tracé : 12,5 px");
 //! ```
 //!
 //! La langue courante est globale (une seule interface par processus) ; elle
 //! se change à chaud, l'interface egui étant redessinée à chaque image.
 
-use std::collections::HashMap;
-use std::fmt::Display;
-use std::sync::OnceLock;
+use mgth_i18n::{Catalogs, LocaleMatch};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Une langue proposée : étiquette BCP 47 et nom dans la langue elle-même.
@@ -38,7 +40,7 @@ pub const LANGUAGES: [Language; 10] = [
 ];
 
 /// Catalogues, dans l'ordre de [`LANGUAGES`].
-const SOURCES: [&str; 10] = [
+const SOURCES: [&str; LANGUAGES.len()] = [
     include_str!("../locales/en.json"),
     include_str!("../locales/fr.json"),
     include_str!("../locales/de.json"),
@@ -51,28 +53,10 @@ const SOURCES: [&str; 10] = [
     include_str!("../locales/zh-CN.json"),
 ];
 
-type Catalog = HashMap<&'static str, &'static str>;
-
-fn catalogs() -> &'static [Catalog] {
-    static PARSED: OnceLock<Vec<Catalog>> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        SOURCES
-            .iter()
-            .enumerate()
-            .map(|(i, src)| {
-                let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(src)
-                    .unwrap_or_else(|e| panic!("catalogue {} invalide : {e}", LANGUAGES[i].tag));
-                map.into_iter()
-                    .filter_map(|(k, v)| {
-                        let v = v.as_str()?.to_owned();
-                        // Chargés une fois pour toute la durée du programme.
-                        Some((&*Box::leak(k.into_boxed_str()), &*Box::leak(v.into_boxed_str())))
-                    })
-                    .collect()
-            })
-            .collect()
-    })
-}
+static CATALOGS: LazyLock<Catalogs> = LazyLock::new(|| {
+    let sources: [_; LANGUAGES.len()] = std::array::from_fn(|i| (LANGUAGES[i].tag, SOURCES[i]));
+    Catalogs::from_json("en", &sources).expect("catalogues de traduction invalides")
+});
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 
@@ -83,9 +67,7 @@ pub fn language() -> Language {
 
 /// Change la langue courante ; `tag` est résolu comme [`resolve`].
 pub fn set_language(tag: &str) {
-    let lang = resolve(tag);
-    let i = LANGUAGES.iter().position(|l| l.tag == lang.tag).unwrap_or(0);
-    CURRENT.store(i, Ordering::Relaxed);
+    CURRENT.store(language_index(tag), Ordering::Relaxed);
 }
 
 /// Langue du système, ramenée à une langue prise en charge.
@@ -97,32 +79,21 @@ pub fn system_language() -> Language {
 /// une langue prise en charge, comme LittleBigMouse : sous-étiquette
 /// principale, tout le chinois vers le simplifié, anglais par défaut.
 pub fn resolve(tag: &str) -> Language {
-    let lower = tag.trim().replace('_', "-").to_ascii_lowercase();
-    // « fr-FR.UTF-8 », « de_DE@euro » (variables d'environnement POSIX).
-    let lower = lower.split(['.', '@']).next().unwrap_or("");
-    let primary = lower.split('-').next().unwrap_or("");
-    let wanted = match primary {
-        "zh" => "zh-CN",
-        "pt" => "pt-BR",
-        p => p,
-    };
-    LANGUAGES.iter().copied().find(|l| l.tag.eq_ignore_ascii_case(wanted)).unwrap_or(LANGUAGES[0])
+    LANGUAGES[language_index(tag)]
+}
+
+fn language_index(tag: &str) -> usize {
+    let selected = CATALOGS.resolve(tag, LocaleMatch::Language);
+    LANGUAGES.iter().position(|l| l.tag == selected).unwrap_or(0)
 }
 
 /// Texte de `key` dans la langue courante, sinon en anglais, sinon la clé.
 pub fn tr(key: &'static str) -> &'static str {
-    let cats = catalogs();
-    cats[CURRENT.load(Ordering::Relaxed)].get(key).or_else(|| cats[0].get(key)).copied().unwrap_or(key)
+    CATALOGS.tr(language().tag, key)
 }
 
-/// Remplace les paramètres nommés `{nom}` de `template`.
-pub fn fill(template: &str, args: &[(&str, &dyn Display)]) -> String {
-    let mut out = template.to_owned();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), &value.to_string());
-    }
-    out
-}
+/// Remplace les paramètres nommés en préservant les accolades présentes dans les valeurs.
+pub use mgth_i18n::fill;
 
 /// Séparateur décimal de la langue courante.
 pub fn decimal_separator() -> char {
