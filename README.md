@@ -6,7 +6,9 @@ Application de mesure sur image : ouvrez une photo ou capturez depuis une camér
 Interface en 10 langues : anglais, français, allemand, espagnol, italien, polonais, portugais (Brésil),
 japonais, coréen et chinois simplifié. La langue du système est choisie par défaut ; une autre se règle
 dans la barre d'état. Les traductions sont dans `crates/i18n/locales/` (une clé → un texte par fichier
-JSON, l'anglais sert de référence).
+JSON, l'anglais sert de référence). Conservez les paramètres entre accolades dans chaque langue,
+même si leur ordre change. Pour vérifier les clés et les paramètres des dix catalogues, lancez
+`cargo test --locked -p meteroscope-i18n`.
 
 ## Fonctionnalités
 

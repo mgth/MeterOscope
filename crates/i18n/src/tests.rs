@@ -2,31 +2,9 @@ use super::*;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-fn placeholders(s: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut rest = s;
-    while let Some(start) = rest.find('{') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('}') else { break };
-        out.insert(after[..end].to_owned());
-        rest = &after[end + 1..];
-    }
-    out
-}
-
 #[test]
 fn catalogs_have_same_keys_and_placeholders() {
-    let cats = catalogs();
-    let en = &cats[0];
-    for (lang, cat) in LANGUAGES.iter().zip(cats) {
-        let missing: Vec<_> = en.keys().filter(|k| !cat.contains_key(*k)).collect();
-        let extra: Vec<_> = cat.keys().filter(|k| !en.contains_key(*k)).collect();
-        assert!(missing.is_empty() && extra.is_empty(), "{} : manquantes {missing:?}, en trop {extra:?}", lang.tag);
-        for (k, v) in cat {
-            assert!(!v.trim().is_empty(), "{} : « {k} » vide", lang.tag);
-            assert_eq!(placeholders(v), placeholders(en[k]), "{} : paramètres de « {k} »", lang.tag);
-        }
-    }
+    CATALOGS.validate().unwrap();
 }
 
 /// Clés citées dans le code par `tr!("…")`.
@@ -59,11 +37,11 @@ fn used_keys() -> BTreeSet<String> {
 
 #[test]
 fn every_used_key_exists_and_every_key_is_used() {
-    let en = &catalogs()[0];
+    let en: BTreeSet<_> = CATALOGS.keys("en").collect();
     let used = used_keys();
-    let missing: Vec<_> = used.iter().filter(|k| !en.contains_key(k.as_str())).collect();
+    let missing: Vec<_> = used.iter().filter(|k| !en.contains(k.as_str())).collect();
     assert!(missing.is_empty(), "clés absentes de en.json : {missing:?}");
-    let unused: Vec<_> = en.keys().filter(|k| !used.contains(**k)).collect();
+    let unused: Vec<_> = en.iter().filter(|k| !used.contains(**k)).collect();
     assert!(unused.is_empty(), "clés inutilisées : {unused:?}");
 }
 
@@ -85,4 +63,10 @@ fn resolve_like_lbm() {
 #[test]
 fn fill_named_parameters() {
     assert_eq!(fill("{a} × {b} px", &[("a", &3), ("b", &"4")]), "3 × 4 px");
+}
+
+#[test]
+fn inserted_values_are_not_expanded_again() {
+    let args: &[(&str, &dyn std::fmt::Display)] = &[("nom", &"Piste {n}"), ("n", &2)];
+    assert_eq!(fill("{nom} — {n}", args), "Piste {n} — 2");
 }

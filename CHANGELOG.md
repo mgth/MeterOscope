@@ -1,5 +1,14 @@
 # Historique des versions
 
+## À paraître
+
+### Correction
+
+- Les traductions conservent les accolades dans les valeurs insérées. Par exemple,
+  « Piste {n} » reste intact même si le message contient aussi un paramètre `{n}`.
+- Dans `fill`, les noms de paramètres doivent être non vides et sans espaces ni accolades.
+  Si un argument est donné plusieurs fois, la dernière valeur est retenue.
+
 ## 1.2.0 — 2026-12-01
 
 ### Nouveautés
