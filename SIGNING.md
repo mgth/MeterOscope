@@ -76,7 +76,7 @@ Inno Setup pads the setup program's product name and version with spaces, so `in
 
 Both stages fail closed: the workflow asserts that `meteroscope.exe` and the setup each carry a `Valid` signature whose simple publisher name is exactly `SignPath Foundation`. A signing request that comes back successful without having signed those files stops the release.
 
-Known limits: the uninstaller that the setup writes into the install directory is not signed, because SignPath cannot reach inside an Inno Setup program. Builds of `main` and of pull requests are never signed. Only a run started on the tag itself is signed (the tag push, or a manual run of the workflow with that tag selected as its ref): rebuilding a tag from a branch publishes it unsigned, with a warning, because SignPath reads the origin of a request from the run. A tag older than this file cannot be signed at all.
+Known limits: the uninstaller that the setup writes into the install directory is not signed, because SignPath cannot reach inside an Inno Setup program. Builds of `main` and of pull requests are never signed. Only a run started on the tag itself is signed (the tag push, or a manual run of the workflow with that tag both selected as its ref and entered as its `tag` input), because SignPath reads the origin of a request from the run. Once SignPath is configured, rebuilding a tag from a branch is refused: it would replace the signed files of that release with unsigned ones. A tag older than this file cannot be signed at all.
 
 ## Cryptographic inventory
 
