@@ -13,6 +13,8 @@ on:
 
 permissions:
   contents: write
+  # Lecture des artefacts du run par SignPath (signature des releases).
+  actions: read
 
 env:
   # Sources compilées : le tag demandé à la main, sinon la référence courante.
@@ -41,6 +43,7 @@ jobs:
         shell: pwsh
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
         run: |
           $v = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'meteroscope' | Select-Object -ExpandProperty version
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
@@ -50,6 +53,68 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "release=$($release.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+          # Signature (SIGNING.md) : les releases seulement, et une fois SignPath configuré.
+          # Tant que la variable SIGNPATH_PROJECT_SLUG est vide, la release sort non signée, comme avant.
+          # SignPath établit l'origine d'une demande d'après la référence du run : on ne signe que
+          # si le run est lancé sur le tag compilé (push du tag, ou lancement manuel sur ce tag).
+          # Reconstruire un tag depuis une branche publierait des fichiers non signés par-dessus
+          # ceux, signés, de sa release : refusé dès que SignPath est configuré.
+          $onTag = $env:GITHUB_REF -eq "refs/tags/$tag"
+          if ($release -and $env:SIGNPATH_PROJECT_SLUG -and -not $onTag) { throw "Relancer le workflow sur le tag $tag lui-même (« Use workflow from ») : depuis $env:GITHUB_REF, il ne peut pas être signé." }
+          $sign = $release -and [bool]$env:SIGNPATH_PROJECT_SLUG
+          if ($release -and -not $sign) { Write-Host "::warning::SignPath n'est pas configuré : la release est publiée sans signature." }
+          "sign=$($sign.ToString().ToLower())" >> $env:GITHUB_OUTPUT
+      # SignPath n'accepte un fichier que sous ce nom et cette version de produit (SIGNING.md) :
+      # contrôlés à chaque compilation, pas seulement le jour d'une release. Un ancien tag
+      # reconstruit à la main n'a pas encore le script.
+      - name: Version de l'exécutable
+        shell: pwsh
+        run: |
+          if (Test-Path installer/Test-ProductVersion.ps1) {
+            installer/Test-ProductVersion.ps1 -Path target/release/meteroscope.exe -Version "${{ steps.version.outputs.version }}"
+          } elseif ('${{ steps.version.outputs.sign }}' -eq 'true') { throw "Ce tag est antérieur à la signature : il ne peut pas être signé." }
+      # SignPath ne signe qu'un artefact du run : l'exécutable y est déposé, signé (après
+      # approbation de la demande sur signpath.io), puis remis à sa place avant l'empaquetage.
+      - name: Exécutable à signer
+        id: unsigned-exe
+        if: steps.version.outputs.sign == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeterOscope-a-signer-exe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: target/release/meteroscope.exe
+          if-no-files-found: error
+          retention-days: 2
+      - name: Signature de l'exécutable (SignPath)
+        if: steps.version.outputs.sign == 'true'
+        # Épinglée par son empreinte : seule action tierce à recevoir le jeton de signature.
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_APPLICATION_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
+          # La configuration d'artefact refuse un fichier d'une autre version (SIGNING.md).
+          # Chaque valeur doit être une chaîne JSON.
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.version) }}
+          wait-for-completion: true
+          # La demande attend l'approbation d'une personne : les 10 minutes par défaut n'y suffisent pas.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed/exe
+      # Une demande peut revenir « réussie » sans avoir signé ce qui compte : on contrôle le fichier.
+      - name: Exécutable signé
+        if: steps.version.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem signed/exe -Recurse -Filter meteroscope.exe | Select-Object -First 1
+          if (-not $exe) { throw "SignPath n'a pas rendu meteroscope.exe" }
+          $s = Get-AuthenticodeSignature -LiteralPath $exe.FullName
+          if ($s.Status -ne 'Valid') { throw "Signature de l'exécutable : $($s.Status) $($s.StatusMessage)" }
+          $publisher = $s.SignerCertificate.GetNameInfo('SimpleName', $false)
+          if ($publisher -ne 'SignPath Foundation') { throw "Exécutable signé par '$publisher'" }
+          Copy-Item $exe.FullName target/release/meteroscope.exe -Force
       - name: Paquet portable
         shell: pwsh
         run: |
@@ -66,7 +131,71 @@ jobs:
           Write-Host "ISCC : $iscc"
           & $iscc /Qp "/DAppVersion=${{ steps.version.outputs.version }}" "/DSourceDir=$PWD\target\release" installer\meteroscope.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Copy-Item installer/Output/*.exe dist/
+          # Inno Setup complète le nom et la version de produit du setup par des espaces, que
+          # SignPath comparerait tels quels : on les retire, puis on contrôle le résultat.
+          $setup = "installer/Output/MeterOscope-${{ steps.version.outputs.version }}-setup-x64.exe"
+          if (Test-Path installer/Trim-SetupVersion.ps1) {
+            installer/Trim-SetupVersion.ps1 -Path $setup
+            installer/Test-ProductVersion.ps1 -Path $setup -Version "${{ steps.version.outputs.version }}"
+          }
+          Copy-Item $setup dist/
+      # Le setup a été retouché après sa compilation : on vérifie qu'il installe et désinstalle
+      # encore (pour l'utilisateur courant, sans interface ; le runner est jeté ensuite).
+      - name: Essai du setup
+        shell: pwsh
+        run: |
+          $setup = (Get-Item "installer/Output/MeterOscope-${{ steps.version.outputs.version }}-setup-x64.exe").FullName
+          $log = "$env:RUNNER_TEMP\setup.log"
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/LOG=$log" -Wait -PassThru
+          if ($p.ExitCode) { Get-Content $log -Tail 40; throw "Le setup a échoué (code $($p.ExitCode))" }
+          $dir = "$env:LOCALAPPDATA\Programs\MeterOscope"
+          if (-not (Test-Path "$dir\MeterOscope.exe")) { Get-Content $log -Tail 40; throw "MeterOscope.exe n'est pas installé dans $dir" }
+          $p = Start-Process "$dir\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($p.ExitCode) { throw "La désinstallation a échoué (code $($p.ExitCode))" }
+          # Le désinstalleur finit son travail depuis une copie temporaire : on lui laisse un instant.
+          for ($i = 0; (Test-Path "$dir\MeterOscope.exe") -and $i -lt 30; $i++) { Start-Sleep -Seconds 1 }
+          if (Test-Path "$dir\MeterOscope.exe") { throw "MeterOscope.exe est encore là après la désinstallation" }
+      # Seconde demande SignPath : le setup, qui contient l'exécutable déjà signé.
+      - name: Setup à signer
+        id: unsigned-setup
+        if: steps.version.outputs.sign == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeterOscope-a-signer-setup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: installer/Output/MeterOscope-${{ steps.version.outputs.version }}-setup-x64.exe
+          if-no-files-found: error
+          retention-days: 2
+      - name: Signature du setup (SignPath)
+        if: steps.version.outputs.sign == 'true'
+        # Épinglée par son empreinte : seule action tierce à recevoir le jeton de signature.
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          # La configuration d'artefact refuse un fichier d'une autre version (SIGNING.md).
+          # Chaque valeur doit être une chaîne JSON.
+          parameters: |
+            version: ${{ toJSON(steps.version.outputs.version) }}
+          wait-for-completion: true
+          # La demande attend l'approbation d'une personne : les 10 minutes par défaut n'y suffisent pas.
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed/setup
+      - name: Setup signé
+        if: steps.version.outputs.sign == 'true'
+        shell: pwsh
+        run: |
+          $name = "MeterOscope-${{ steps.version.outputs.version }}-setup-x64.exe"
+          $setup = Get-ChildItem signed/setup -Recurse -Filter $name | Select-Object -First 1
+          if (-not $setup) { throw "SignPath n'a pas rendu $name" }
+          $s = Get-AuthenticodeSignature -LiteralPath $setup.FullName
+          if ($s.Status -ne 'Valid') { throw "Signature du setup : $($s.Status) $($s.StatusMessage)" }
+          $publisher = $s.SignerCertificate.GetNameInfo('SimpleName', $false)
+          if ($publisher -ne 'SignPath Foundation') { throw "Setup signé par '$publisher'" }
+          Copy-Item $setup.FullName dist/ -Force
       - uses: actions/upload-artifact@v4
         with:
           name: MeterOscope-${{ steps.version.outputs.version }}-windows-x64

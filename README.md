@@ -97,6 +97,25 @@ iscc /DAppVersion=1.2.0 installer\meteroscope.iss
 
 L'icône se régénère depuis ses sources SVG avec `assets/icon/generate.sh`.
 
+### Signature des releases Windows
+
+Les versions publiées à ce jour **ne sont pas signées** : la candidature de MeterOscope au programme
+gratuit de [SignPath Foundation](https://signpath.org) n'est pas encore acceptée. Tout est prêt pour
+le jour où elle le sera : `.github/workflows/windows.yml` fera alors signer l'exécutable, puis le
+setup qui le contient, à chaque release (tag `v*`). Le fonctionnement, les réglages à faire et la
+politique de signature sont décrits dans [SIGNING.md](SIGNING.md).
+
+## Code signing policy
+
+MeterOscope has applied for free code signing provided by [SignPath.io](https://about.signpath.io),
+certificate by [SignPath Foundation](https://signpath.org). The application is not accepted yet:
+current releases are unsigned.
+
+- Committers, reviewers and approvers: [Mathieu GRENET](https://github.com/mgth)
+- Privacy: this program will not transfer any information to other networked systems unless
+  specifically requested by the user or the person installing or operating it.
+- Details: [SIGNING.md](SIGNING.md)
+
 ## Soutenir le projet
 
 Si MeterOscope vous est utile, vous pouvez soutenir son développement :
