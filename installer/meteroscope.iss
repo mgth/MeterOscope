@@ -24,6 +24,9 @@ AppPublisherURL=https://github.com/mgth/MeterOscope
 AppSupportURL=https://github.com/mgth/MeterOscope/issues
 AppUpdatesURL=https://github.com/mgth/MeterOscope/releases
 VersionInfoVersion={#AppVersion}
+; Nom et version du produit dans le setup : contrôlés à la signature (SIGNING.md).
+VersionInfoProductName={#AppName}
+VersionInfoProductTextVersion={#AppVersion}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
