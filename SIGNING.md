@@ -9,7 +9,7 @@ Once it is active, Windows releases are Authenticode-signed through SignPath. No
 | Role | Who | What they may do |
 | --- | --- | --- |
 | Contributor | anyone | Open a pull request. Outside contributions are reviewed and merged by the maintainer; contributors cannot merge or trigger a signature. |
-| Maintainer (reviewer and approver) | [@mgth](https://github.com/mgth) | Review and merge pull requests into `main`, his own included once CI passes; push a `v*` tag and approve the signing requests in SignPath. |
+| Maintainer (reviewer and approver) | [@mgth](https://github.com/mgth) | Review and merge pull requests into `main`, their own included once CI passes; push a `v*` tag and approve the signing requests in SignPath. |
 
 Multi-factor authentication is required on the GitHub and SignPath accounts of everyone holding a Reviewer or Approver role.
 
