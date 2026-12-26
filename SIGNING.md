@@ -8,9 +8,8 @@ Once it is active, Windows releases are Authenticode-signed through SignPath. No
 
 | Role | Who | What they may do |
 | --- | --- | --- |
-| Author | anyone | Open a pull request. Authors cannot merge their own work or trigger a signature. |
-| Reviewer | [@mgth](https://github.com/mgth) | Approve and merge pull requests into `main`. |
-| Approver | [@mgth](https://github.com/mgth) | Push a `v*` tag and approve the signing requests in SignPath. |
+| Contributor | anyone | Open a pull request. Outside contributions are reviewed and merged by the maintainer; contributors cannot merge or trigger a signature. |
+| Maintainer (reviewer and approver) | [@mgth](https://github.com/mgth) | Review and merge pull requests into `main`, his own included once CI passes; push a `v*` tag and approve the signing requests in SignPath. |
 
 Multi-factor authentication is required on the GitHub and SignPath accounts of everyone holding a Reviewer or Approver role.
 
@@ -77,7 +76,7 @@ Inno Setup pads the setup program's product name and version with spaces, so `in
 
 Both stages fail closed: the workflow asserts that `meteroscope.exe` and the setup each carry a `Valid` signature whose simple publisher name is exactly `SignPath Foundation`. A signing request that comes back successful without having signed those files stops the release.
 
-Known limits: the uninstaller that the setup writes into the install directory is not signed, because SignPath cannot reach inside an Inno Setup program. Builds of `main` and of pull requests are never signed. A tag older than this file cannot be signed by re-running the workflow on it.
+Known limits: the uninstaller that the setup writes into the install directory is not signed, because SignPath cannot reach inside an Inno Setup program. Builds of `main` and of pull requests are never signed. Only a run started on the tag itself is signed (the tag push, or a manual run of the workflow with that tag selected as its ref): rebuilding a tag from a branch publishes it unsigned, with a warning, because SignPath reads the origin of a request from the run. A tag older than this file cannot be signed at all.
 
 ## Cryptographic inventory
 

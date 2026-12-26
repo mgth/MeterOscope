@@ -55,8 +55,13 @@ jobs:
           "release=$($release.ToString().ToLower())" >> $env:GITHUB_OUTPUT
           # Signature (SIGNING.md) : les releases seulement, et une fois SignPath configuré.
           # Tant que la variable SIGNPATH_PROJECT_SLUG est vide, la release sort non signée, comme avant.
-          $sign = $release -and [bool]$env:SIGNPATH_PROJECT_SLUG
-          if ($release -and -not $sign) { Write-Host "::warning::SignPath n'est pas configuré : la release est publiée sans signature." }
+          # SignPath établit l'origine d'une demande d'après la référence du run : on ne signe que
+          # si le run est lancé sur le tag compilé (push du tag, ou lancement manuel sur ce tag),
+          # pas quand un tag est reconstruit depuis une branche.
+          $onTag = $env:GITHUB_REF -eq "refs/tags/$tag"
+          $sign = $release -and [bool]$env:SIGNPATH_PROJECT_SLUG -and $onTag
+          if ($release -and -not $env:SIGNPATH_PROJECT_SLUG) { Write-Host "::warning::SignPath n'est pas configuré : la release est publiée sans signature." }
+          elseif ($release -and -not $onTag) { Write-Host "::warning::Le run n'est pas lancé sur le tag $tag lui-même ($env:GITHUB_REF) : la release est publiée sans signature." }
           "sign=$($sign.ToString().ToLower())" >> $env:GITHUB_OUTPUT
       # SignPath n'accepte un fichier que sous ce nom et cette version de produit (SIGNING.md) :
       # contrôlés à chaque compilation, pas seulement le jour d'une release. Un ancien tag
