@@ -11,7 +11,7 @@ Once it is active, Windows releases are Authenticode-signed through SignPath. No
 | Contributor | anyone | Open a pull request. Outside contributions are reviewed and merged by the maintainer; contributors cannot merge or trigger a signature. |
 | Maintainer (reviewer and approver) | [@mgth](https://github.com/mgth) | Review and merge pull requests into `main`, their own included once CI passes; push a `v*` tag and approve the signing requests in SignPath. |
 
-Multi-factor authentication is required on the GitHub and SignPath accounts of everyone holding a Reviewer or Approver role.
+Multi-factor authentication is required on the GitHub and SignPath accounts of the maintainer.
 
 Only releases built by the workflow in this repository (`.github/workflows/windows.yml`), from this repository's own sources, on GitHub-hosted runners, are ever submitted for signing. Nothing is signed from a local machine.
 
